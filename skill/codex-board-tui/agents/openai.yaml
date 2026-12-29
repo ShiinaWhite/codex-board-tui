@@ -1,0 +1,6 @@
+interface:
+  display_name: "Codex Board TUI"
+  short_description: "Follow an explicitly requested Codex agent discussion in Windows Terminal"
+  default_prompt: "Use $codex-board-tui for a one-off discussion of this task. Ask the agents to review each other's proposals."
+policy:
+  allow_implicit_invocation: false

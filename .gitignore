@@ -1,0 +1,32 @@
+# Developer environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.coverage
+build/
+dist/
+*.egg-info/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Never ship local runs
+.env*
+.codex/
+.codex-board-tui-install.json
+config.toml
+auth.json
+*.sqlite*
+*.db*
+*.jsonl
+*.log
+*.pem
+*.key
+*.zip
+*.bak
+*.png
+*.gif
+!assets/codex-board-tui.gif

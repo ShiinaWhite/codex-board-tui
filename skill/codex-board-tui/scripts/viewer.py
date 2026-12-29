@@ -1,0 +1,595 @@
+"""Read-only Textual spectator. Receives a single private live session."""
+
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from functools import lru_cache
+
+from rich.cells import cell_len
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.widget import Widget
+from wcwidth import iter_graphemes
+
+BG, BASE, PANEL, HOVER = "#1e1e2e", "#11111b", "#181825", "#2b2c42"
+INK, SUB, DIM, LINE = "#cdd6f4", "#bac2de", "#9399b2", "#45475a"
+AQUA, BLUE, LILAC, GREEN, PEACH, RED = (
+    "#89dceb",
+    "#89b4fa",
+    "#cba6f7",
+    "#a6e3a1",
+    "#fab387",
+    "#f38ba8",
+)
+COLORS = {"east": BLUE, "west": GREEN, "north": PEACH, "root": LILAC}
+NAMES = ("east", "west", "north")
+CONTROL = re.compile(
+    r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff\ud800-\udfff]"
+)
+UUID = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
+
+
+def plain(value):
+    return CONTROL.sub("·", str(value).replace("\r\n", "\n").expandtabs(4))
+
+
+def label(value):
+    return plain(value).replace("\n", " ")
+
+
+def txt(*parts):
+    result = Text(no_wrap=True, overflow="crop")
+    for part in parts:
+        if isinstance(part, tuple):
+            result.append(*part)
+        else:
+            result.append(part)
+    return result
+
+
+def fit(t, width, bg=None):
+    out = t.copy()
+    out.truncate(max(0, width), overflow="ellipsis", pad=True)
+    if bg:
+        out.stylize_before("on " + bg)
+    return out
+
+
+def row(width, bg, left, right=None):
+    if right is None:
+        return fit(left, width, bg)
+    rw = min(width, right.cell_len)
+    return txt(fit(left, width - rw, bg), fit(right, rw, bg))
+
+
+@lru_cache(maxsize=180)
+def wrap(body, width):
+    """Each line remembers its source position across CJK terminal resizes."""
+    result = []
+    start = 0
+    for paragraph in body.split("\n"):
+        line, used = [], 0
+        for char in iter_graphemes(paragraph):
+            n = cell_len(char)
+            if used + n > width and line:
+                # Keep a short string of closing marks with its preceding grapheme.
+                split = len(line)
+                if char in "。！？，、；：）》】」』…％,.!?:;)]":
+                    while split > 1 and line[split - 1] in "。！？，、；：）》】」』…％,.!?:;)]":
+                        split -= 1
+                    split = max(1, split - 1)
+                while split > 1 and line[split - 1] in "（《【「『([":
+                    split -= 1
+                carry = line[split:]
+                if cell_len("".join(carry)) + n > width:
+                    split, carry = len(line), []
+                part = "".join(line[:split])
+                result.append((start, part))
+                start += len(part)
+                line, used = carry, cell_len("".join(carry))
+            line.append(char)
+            used += n
+        result.append((start, "".join(line)))
+        start += len(line) + 1
+    return result
+
+
+def local_time(stamp):
+    try:
+        return datetime.fromisoformat(stamp).astimezone().strftime("%H:%M:%S")
+    except (TypeError, ValueError):
+        return "--:--:--"
+
+
+class Desk(Widget):
+    DEFAULT_CSS = "Desk { width: 100%; height: 100%; background: #1e1e2e; color: #cdd6f4; }"
+
+    def __init__(self):
+        super().__init__()
+        self.begin = time.monotonic()
+        self.stop = None
+        self.packet = {}
+        self.posts = []
+        self.index = {}
+        self.selected = None
+        self.thread = None
+        self.member = None
+        self.focus_mode = False
+        self.nav = False
+        self.follow = True
+        self.bookmark = None
+        self.history = []
+        self.unread = 0
+        self.rows = []
+        self.hits = {}
+        self.page = 1
+        self.top_line = 0
+        self.stalled = False
+
+    def apply(self, packet):
+        if packet.get("disconnected"):
+            self.stop = time.monotonic()
+            self.stalled = True
+            self.refresh()
+            return
+        if not self.follow:
+            self.unread += sum(p["id"] not in self.index for p in packet["posts"])
+        self.packet = packet
+        if packet["end"]:
+            self.stop = time.monotonic()
+        self.posts = [
+            dict(
+                p,
+                no=f"#{i:02}",
+                who=label(p["author"]).rsplit("/", 1)[-1],
+                body=plain(p["text"]).strip(),
+                channel=label(p["channel"]),
+                clock=local_time(p["stamp"]),
+            )
+            for i, p in enumerate(packet["posts"], 1)
+        ]
+        self.index = {p["id"]: p for p in self.posts}
+        for p in self.posts:
+            p["body"] = UUID.sub(lambda m: self.index.get(m[0], {}).get("no", m[0]), p["body"])
+        self.refresh()
+
+    @property
+    def filtered(self):
+        return [
+            p
+            for p in self.posts
+            if (not self.thread or p["thread"] == self.thread)
+            and (not self.member or p["who"] == self.member)
+        ]
+
+    def feed(self, width, visible):
+        rows = []
+        channels = len({p["channel"] for p in self.posts}) > 1
+        for p in visible:
+            who, mid = p["who"], p["id"]
+            color = COLORS.get(who, LILAC)
+            active = mid == self.selected
+            bg = HOVER if active else BG
+            root = self.index.get(p["thread"])
+            rail = (" ▌ " if active else " │ ", color if active else LINE)
+            head = txt(
+                rail, ("● ", color), (who.capitalize(), "bold " + color), ("   " + p["no"], DIM)
+            )
+            if channels:
+                head.append("  #" + p["channel"], AQUA)
+            if root and root["id"] != mid:
+                head.append("   ↳  同串 " + root["no"] + "  " + root["who"].capitalize(), SUB)
+            rows.append((mid, -1, row(width, bg, head, txt((p["clock"] + "   ", DIM)))))
+            for off, line in wrap(p["body"], max(4, width - 8)):
+                rows.append((mid, off, row(width, bg, txt(rail, "  ", (line, INK)))))
+            rows.append((mid, len(p["body"]) + 1, row(width, BG, txt())))
+        return rows
+
+    def navigation(self, width, height):
+        result = []
+
+        def add(left="", color=SUB, right="", bg=PANEL):
+            result.append(row(width, bg, txt(("  " + left, color)), txt((right + "  ", DIM))))
+
+        add()
+        add("会话  /  BOARD", "bold " + DIM)
+        add()
+        add(
+            "◆ 全部消息",
+            "bold " + AQUA if not self.member else SUB,
+            str(len(self.posts)),
+            HOVER if not self.member and not self.thread else PANEL,
+        )
+        add("  讨论串", SUB, str(len({p["thread"] for p in self.posts})))
+        add()
+        add("团队  /  TEAM", "bold " + DIM)
+        add()
+        for i, name in enumerate(NAMES[: self.packet.get("expected", 3)], 1):
+            num = sum(p["who"] == name for p in self.posts)
+            add(
+                f"{i}  ● {name.capitalize()}",
+                "bold " + COLORS[name],
+                str(num) if num else "·",
+                HOVER if self.member == name else PANEL,
+            )
+        if height >= 19:
+            add()
+            add("─" * (width - 4), LINE)
+            add()
+            add("本场动态", DIM)
+            add(
+                "已加入",
+                SUB,
+                f"{self.packet.get('joined', 0)} / {self.packet.get('expected', '–')}",
+            )
+            add("最新帖子", SUB, self.posts[-1]["clock"] if self.posts else "—")
+        while len(result) < height - 2:
+            add()
+        if len(result) < height:
+            add("只读旁观", DIM)
+        while len(result) < height:
+            add()
+        return result[:height]
+
+    def detail(self, width, height):
+        p = self.index.get(self.selected)
+        seq = [x for x in self.posts if p and x["thread"] == p["thread"]]
+        result = [
+            row(width, PANEL, txt()),
+            row(
+                width,
+                PANEL,
+                txt(("  同串  /  THREAD", "bold " + DIM)),
+                txt((f"{len(seq)} 条  ", DIM)),
+            ),
+            row(width, PANEL, txt()),
+        ]
+        items = []
+        for x in seq:
+            hot = x == p
+            bg = HOVER if hot else PANEL
+            items.append(
+                row(
+                    width,
+                    bg,
+                    txt(
+                        ("  " + x["no"] + "  ", DIM),
+                        (x["who"].capitalize(), "bold " + COLORS.get(x["who"], LILAC)),
+                    ),
+                    txt((x["clock"] + "  ", DIM)),
+                )
+            )
+            lines = wrap(x["body"], width - 4)
+            for i, (_, s) in enumerate(lines[:5]):
+                if i == 4 and len(lines) > 5:
+                    s += "…"
+                items.append(row(width, bg, txt(("  " + s, SUB))))
+            items.append(row(width, PANEL, txt()))
+        if p and seq and p != seq[0] and len(items) > height - 4:
+            pos = next((i for i, t in enumerate(items) if t.plain.strip().startswith(p["no"])), 0)
+            items = items[max(0, pos - (height - 4) // 2) :]
+        result.extend(items)
+        while len(result) < height:
+            result.append(row(width, PANEL, txt()))
+        return result[:height]
+
+    def render(self):
+        w, h = self.size
+        if w < 36 or h < 8:
+            return txt(("  放大窗口以阅读 · q 退出", PEACH))
+        self.hits = {}
+        seconds = int((self.stop or time.monotonic()) - self.begin)
+        clock = f"{seconds // 60:02}:{seconds % 60:02}"
+        top = txt(
+            ("  ◈  ", "bold " + BASE + " on " + LILAC),
+            ("  CODEX", "bold " + INK),
+            (" BOARD", "bold " + LILAC),
+            (" TUI", "bold " + AQUA),
+        )
+        if w > 68:
+            top.append("     /    ", LINE)
+            top.append("实时讨论", SUB)
+        status, tone = ("● LIVE", GREEN) if self.packet.get("ok") else ("◌ 同步中", PEACH)
+        if not self.packet:
+            status, tone = "◌ 正在连接", DIM
+        if self.stop:
+            status, tone = (
+                ("● 末批已缓存", GREEN)
+                if self.packet.get("ok") and not self.stalled
+                else ("! 末批未核实", RED)
+            )
+        ribbon = row(
+            w,
+            BASE,
+            top,
+            txt((" " + status + " ", "bold " + BASE + " on " + tone), ("   " + clock + "   ", SUB)),
+        )
+        left = 22 if w >= 104 and not self.focus_mode else 0
+        right = 39 if w >= 152 and not self.focus_mode and not self.thread else 0
+        area = w - left - right
+        body_h = h - 3
+        self.page = body_h - 2
+        visible = self.filtered
+        if visible and (self.follow or self.selected not in {x["id"] for x in visible}):
+            self.selected = visible[-1]["id"]
+        title = "# " + (visible[-1]["channel"] if visible else "message-board")
+        if len({x["channel"] for x in visible}) > 1:
+            title = "全部频道"
+        if self.thread:
+            title = "‹  讨论串  " + self.index.get(self.thread, {}).get("no", "")
+        if self.member:
+            title += "   /   " + self.member.capitalize()
+        state = "追新" if self.follow else "回看" + (f"  +{self.unread}" if self.unread else "")
+        heading = row(
+            area,
+            BG,
+            txt(("   " + title, "bold " + INK)),
+            txt((f"{len(visible)} 帖   ", DIM), (state + "   ", AQUA if self.follow else PEACH)),
+        )
+        mid = [heading, row(area, BG, txt(("   " + "─" * (area - 6), LINE)))]
+        self.rows = self.feed(area, visible)
+        bottom = max(0, len(self.rows) - self.page)
+        if self.follow:
+            self.top_line = bottom
+        elif self.bookmark:
+            indices = [
+                i
+                for i, (key, off, _) in enumerate(self.rows)
+                if key == self.bookmark[0] and off <= self.bookmark[1]
+            ]
+            self.top_line = min(bottom, indices[-1] if indices else 0)
+        else:
+            self.top_line = 0
+        if visible:
+            for key, _, t in self.rows[self.top_line : self.top_line + self.page]:
+                self.hits[len(mid) + 1] = key
+                mid.append(t)
+        else:
+            empty = (
+                "此筛选下暂无帖子"
+                if self.posts
+                else "本场没有帖子"
+                if self.stop and tone == GREEN
+                else "连接已断开"
+                if self.stalled
+                else "本场记录未核实"
+                if self.stop
+                else "等候第一条消息"
+                if self.packet.get("root")
+                else "正在建立专属频道"
+            )
+            for _ in range(max(0, self.page // 2 - 2)):
+                mid.append(row(area, BG, txt()))
+            for s, c in [
+                ("─  ◇  ─  ◆  ─  ◇  ─", LILAC),
+                (empty, INK),
+                ("在此只读旁观，退出窗口不影响任务", DIM),
+            ]:
+                mid.append(row(area, BG, txt(" " * max(0, (area - cell_len(s)) // 2), (s, c))))
+        while len(mid) < body_h:
+            mid.append(row(area, BG, txt()))
+        sidebar = self.navigation(left, body_h) if left else []
+        details = self.detail(right, body_h) if right else []
+        self.left = left
+        self.area = area
+        output = [ribbon]
+        for y, line in enumerate(mid[:body_h]):
+            output.append(txt(sidebar[y] if left else "", line, details[y] if right else ""))
+        note = (
+            "末批未核实"
+            if tone == RED
+            else ("讨论结束 · 仅本窗口缓存，关闭后不归档" if w >= 96 else "已结束 · 不归档")
+            if self.stop
+            else "跟随最新"
+            if self.follow
+            else "后台继续收帖"
+        )
+        if not self.follow:
+            note += f"   ·   回看  +{self.unread}"
+        hint = "Esc 返回" if self.thread or self.member else "Enter 同串"
+        output.append(
+            row(
+                w,
+                HOVER,
+                txt(("  " + note, tone if self.follow else PEACH)),
+                txt((("↑ ↓ 浏览     " if w >= 74 else "") + hint + "    End 追新  ", SUB)),
+            )
+        )
+        keys = [
+            ("q", "退出"),
+            ("?", "帮助"),
+            ("Space", "暂停" if self.follow else "追新"),
+            ("f", "专注"),
+            ("1–3", "成员"),
+            ("0", "全部"),
+            ("PgUp", "回看"),
+            ("j/k", "选帖"),
+        ]
+        footer = txt("  ")
+        for key, desc in keys:
+            chunk = txt((key, "bold " + AQUA), (" " + desc + "    ", SUB))
+            if footer.cell_len + chunk.cell_len > w:
+                break
+            footer.append(chunk)
+        output.append(row(w, BASE, footer))
+        if self.nav:
+            lines = [
+                "◈   使用帮助",
+                "",
+                "↑ ↓   上下滚动       j k   选择帖子",
+                "PgUp / PgDn   翻页    Home   最早",
+                "Enter   进入同串      Esc   返回",
+                "1 2 3   按成员筛选    0   全部",
+                "Space   暂停 / 继续   End   追新",
+                "f   专注阅读          q   仅退出旁观",
+                "",
+                "末批已缓存仅指窗口收齐，不表示成员已读。",
+                "Esc 关闭",
+            ]
+            start = max(1, (h - len(lines)) // 2)
+            for i, s in enumerate(lines[: h - 2]):
+                output[start + i] = row(
+                    w, PANEL, txt(" " * max(2, (w - 42) // 2), (s, AQUA if i == 0 else INK))
+                )
+        return Text("\n").join(output)
+
+    def position(self, offset):
+        self.follow = False
+        self.top_line = max(0, min(offset, len(self.rows) - self.page))
+        self.bookmark = self.rows[self.top_line][:2] if self.rows else None
+        if self.rows and not any(
+            r[0] == self.selected for r in self.rows[self.top_line : self.top_line + self.page]
+        ):
+            self.selected = self.rows[self.top_line][0]
+        self.refresh()
+
+    def choose(self, mid):
+        if not mid:
+            return
+        indexes = [i for i, r in enumerate(self.rows) if r[0] == mid]
+        if indexes:
+            self.selected = mid
+            first, last = indexes[0], indexes[-1]
+            self.position(
+                first
+                if first < self.top_line or last >= self.top_line + self.page
+                else self.top_line
+            )
+
+    def handle(self, key):
+        if self.nav:
+            self.nav = False
+        elif key in ("question_mark", "?", "f1"):
+            self.nav = True
+        elif key == "f":
+            self.focus_mode = not self.focus_mode
+        elif key in ("down", "up", "pageup", "pagedown", "home"):
+            self.position(
+                self.top_line
+                + {
+                    "down": 1,
+                    "up": -1,
+                    "pageup": 1 - self.page,
+                    "pagedown": self.page - 1,
+                    "home": -self.top_line,
+                }[key]
+            )
+        elif key == "space" and self.follow:
+            self.position(self.top_line)
+        elif key in ("space", "end", "0"):
+            self.thread = self.member = self.bookmark = None
+            self.follow = True
+            self.history.clear()
+            self.unread = 0
+        elif key in ("1", "2", "3") and int(key) <= self.packet.get("expected", 3):
+            self.member = NAMES[int(key) - 1]
+            self.follow = False
+            self.thread = self.bookmark = self.selected = None
+            self.history.clear()
+        elif key in ("j", "k", "tab", "shift+tab"):
+            ids = [p["id"] for p in self.filtered]
+            if self.selected in ids:
+                direction = 1 if key in ("j", "tab") else -1
+                self.choose(ids[min(len(ids) - 1, max(0, ids.index(self.selected) + direction))])
+        elif key == "enter" and self.selected in self.index and not self.thread:
+            self.position(self.top_line)
+            self.history.append((self.member, self.bookmark, self.selected))
+            self.thread = self.index[self.selected]["thread"]
+            self.member = self.bookmark = None
+        elif key == "escape":
+            if self.history:
+                self.thread = None
+                self.member, self.bookmark, self.selected = self.history.pop()
+            elif self.member or self.thread:
+                self.handle("end")
+            else:
+                self.focus_mode = False
+        self.refresh()
+
+    def on_click(self, event):
+        if self.nav:
+            self.handle("escape")
+        elif event.x < self.left:
+            if event.y == 4:
+                self.handle("0")
+            elif 9 <= event.y <= 11:
+                self.handle(str(event.y - 8))
+        elif event.x < self.left + self.area and event.y in self.hits:
+            self.choose(self.hits[event.y])
+            if event.chain >= 2:
+                self.handle("enter")
+
+    def on_mouse_scroll_up(self):
+        self.position(self.top_line - 3)
+
+    def on_mouse_scroll_down(self):
+        self.position(self.top_line + 3)
+
+
+class Board(App):
+    TITLE = "Codex Board TUI"
+    BINDINGS = [("q", "quit", "退出旁观"), ("ctrl+c", "quit", "退出旁观")]
+    ENABLE_COMMAND_PALETTE = False
+
+    def __init__(self, token=None):
+        super().__init__()
+        self.token = token
+        self.desk = Desk()
+        self.pending = None
+        self.changed = threading.Event()
+        self.lost = False
+
+    def compose(self) -> ComposeResult:
+        yield self.desk
+
+    def on_mount(self):
+        if self.token:
+            threading.Thread(target=self.receive, daemon=True).start()
+        self.set_interval(0.10, self.check_mail)
+        self.set_interval(1, self.tick)
+
+    def tick(self):
+        if not self.desk.stop:
+            self.desk.refresh()
+
+    def receive(self):
+        import link_pipe as pipe
+
+        try:
+            handle = pipe.connect(self.token)
+            try:
+                pipe.send(handle, {"hello": 1})
+                while True:
+                    snapshot = pipe.receive(handle)
+                    self.pending = snapshot
+                    self.changed.set()
+                    pipe.send(handle, {"cached": pipe.receipt(snapshot)})
+                    if snapshot["end"]:
+                        return
+            finally:
+                handle.Close()
+        except Exception:
+            self.lost = True
+            self.changed.set()
+
+    def check_mail(self):
+        if self.changed.is_set():
+            self.changed.clear()
+            if self.pending:
+                self.desk.apply(self.pending)
+            if self.lost:
+                self.desk.apply({"disconnected": True})
+
+    def on_key(self, event):
+        self.desk.handle(event.key)
+
+
+if __name__ == "__main__":
+    # Only adjust the independent terminal process, never the parent environment.
+    if sys.stdout.isatty():
+        os.environ.pop("NO_COLOR", None)
+        os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
+    Board(sys.argv[1]).run()
