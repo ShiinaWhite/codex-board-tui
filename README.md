@@ -76,6 +76,10 @@ python -B tools/manage.py uninstall
 
 For an update, uninstall first, then install from the new checkout. Management commands reject unknown or locally modified installations. Save intentional changes before replacing an installation.
 
+## Community
+
+[LINUX DO](https://linux.do/) · A Chinese-language community for developers and tech enthusiasts.
+
 ## License
 
 [Apache License 2.0](LICENSE). Runtime dependencies retain their own licenses. The interface uses colors inspired by [Catppuccin Mocha](https://catppuccin.com/palette/) and thread navigation inspired by [Zulip Terminal](https://github.com/zulip/zulip-terminal).

@@ -72,6 +72,10 @@ python -B tools/manage.py uninstall
 
 升级时先卸载旧版，再从新版目录安装。遇到非本安装器管理的目录或文件改动会停止，请先保留自行修改的内容。
 
+## 友情链接
+
+[LINUX DO](https://linux.do/) · 开发者和技术爱好者的中文交流社区。
+
 ## 许可
 
 本项目使用 [Apache License 2.0](LICENSE)。第三方依赖保留各自许可。配色参考 [Catppuccin Mocha](https://catppuccin.com/palette/)，讨论串交互参考 [Zulip Terminal](https://github.com/zulip/zulip-terminal)。
