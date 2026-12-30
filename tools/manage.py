@@ -12,7 +12,7 @@ from pathlib import Path
 
 NAME = "codex-board-tui"
 SOURCE = Path(__file__).resolve().parents[1]
-SCRIPTS = ("board.py", "live.py", "viewer.py", "link_pipe.py")
+SCRIPTS = ("board.py", "live.py", "viewer.py", "link_pipe.py", "native.py")
 MARKER = ".codex-board-tui-install.json"
 
 

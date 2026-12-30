@@ -208,7 +208,8 @@ def run(args, brief):
         db = Path(folder) / "db"
         db.mkdir()
         env = dict(os.environ, CODEX_SQLITE_HOME=str(db), CODEX_BOARD_CHILD="1")
-        env.pop("CODEX_THREAD_ID", None)
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID"):
+            env.pop(key, None)
         returncode, events, viewer = execute(
             command(exe, args, db),
             folder,

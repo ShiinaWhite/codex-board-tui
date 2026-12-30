@@ -69,6 +69,22 @@ def fill(folder, n=6, long=False):
 
 
 class Check(unittest.IsolatedAsyncioTestCase):
+    async def test_topic_before_posts(self):
+        self.assertEqual(live.brief_topic("Private brief\nTopic: hidden"), "")
+        self.assertEqual(live.brief_topic("East: 体验"), "")
+        topic = live.brief_topic("议题：要不要离线同步？\nprivate")
+        self.assertEqual(topic, "要不要离线同步？")
+        monitor = live.Monitor(2, topic=topic)
+        monitor.poll(None, None, 0)
+        app = Board()
+        async with app.run_test(size=(48, 22)) as pilot:
+            app.show_snapshot(monitor.latest)
+            await pilot.press("r")
+            lines = app.desk.render().plain.splitlines()
+            self.assertIn(topic, lines[1])
+            self.assertNotIn("private", str(lines))
+            self.assertEqual([cell_len(line) for line in lines], [48] * 22)
+
     async def test_root_timeline(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td)

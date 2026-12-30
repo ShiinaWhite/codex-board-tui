@@ -13,6 +13,7 @@ Optional style checks are `ruff check .` and `ruff format --check .`.
 ## Code map
 
 - `skill/codex-board-tui/scripts/board.py` handles explicit invocation, CLI compatibility and per-agent receipt checks.
+- `native.py` checks the local host and turn, identifies the discussion by its Root post and connects the spectator before delegation.
 - `live.py` drains the CLI stream and polls the per-run SQLite board. The sender keeps only the newest complete snapshot so slow viewers do not block Codex.
 - `link_pipe.py` implements framed JSON over a local, current-user Windows pipe.
 - `viewer.py` renders the Textual UI and keeps the reading position independent from delivery.

@@ -24,7 +24,7 @@ def address(token):
     return r"\\.\pipe\CodexBoardTUI-" + token
 
 
-def create():
+def create(token=None):
     access = ws.OpenProcessToken(win32api.GetCurrentProcess(), 8)
     try:
         sid = ws.GetTokenInformation(access, ws.TokenUser)[0]
@@ -35,7 +35,7 @@ def create():
     attrs = pywintypes.SECURITY_ATTRIBUTES()
     attrs.bInheritHandle = False
     attrs.SECURITY_DESCRIPTOR.SetSecurityDescriptorDacl(True, acl, False)
-    token = uuid.uuid4().hex
+    token = token or uuid.uuid4().hex
     # FIRST_PIPE_INSTANCE, byte stream, only one local client.
     handle = wp.CreateNamedPipe(
         address(token),

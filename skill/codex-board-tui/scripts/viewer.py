@@ -1,4 +1,4 @@
-"""Read-only Textual spectator. Receives a single private live session."""
+"""Read-only Textual spectator. Keeps recent rounds in memory for one conversation."""
 
 import os
 import re
@@ -112,16 +112,20 @@ def local_time(stamp):
         return "--:--:--"
 
 
+def timestamp_key(p):
+    try:
+        return datetime.fromisoformat(p["stamp"]).timestamp()
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return 0
+
+
 def timeline_key(p):
     # CLI events use local observation times. Preserve board order on equal stamps.
     if p.get("kind") == "summary":
         return float("inf")
     if p.get("kind") == "open":
         return float("-inf")
-    try:
-        return datetime.fromisoformat(p["stamp"]).timestamp()
-    except (TypeError, ValueError, OSError, OverflowError):
-        return 0
+    return timestamp_key(p)
 
 
 def summary_lines(body, width):
@@ -144,6 +148,10 @@ class Desk(Widget):
 
     def __init__(self):
         super().__init__()
+        self.round_index = self.round_count = 0
+        self.reset_view()
+
+    def reset_view(self):
         self.begin = time.monotonic()
         self.stop = None
         self.packet = {}
@@ -174,14 +182,21 @@ class Desk(Widget):
             self.refresh()
             return
         self.packet = packet
+        aliases = packet.get("aliases", {})
+
+        def display(body):
+            for path, short in aliases.items():
+                body = body.replace(path, "/root/" + short)
+            return body
+
         if packet["end"]:
             self.stop = time.monotonic()
         self.posts = [
             dict(
                 p,
                 no=f"#{i:02}",
-                who=label(p["author"]).rsplit("/", 1)[-1],
-                body=plain(p["text"]).strip(),
+                who=aliases.get(p["author"]) or label(p["author"]).rsplit("/", 1)[-1],
+                body=display(plain(p["text"]).strip()),
                 channel=label(p["channel"]),
                 clock=local_time(p["stamp"]),
             )
@@ -198,13 +213,21 @@ class Desk(Widget):
                     who="root",
                     thread=None,
                     target=label(a["target"]),
-                    body=plain(a["text"]).strip(),
+                    body=display(plain(a["text"]).strip()),
                     clock=local_time(a["stamp"]),
                     stamp=a["stamp"],
                 )
             )
-        self.summary = next((a for a in reversed(activity) if a["kind"] == "summary"), None)
-        self.timeline = list(merge(self.posts, activity, key=timeline_key))
+        recent = activity[packet.get("past_count", 0) :]
+        self.summary = next((a for a in reversed(recent) if a["kind"] == "summary"), None)
+        if packet.get("stage_id"):
+            lookup = {p["id"]: p for p in self.posts}
+            for number, mid in enumerate(packet["stages"], 1):
+                if mid in lookup:
+                    lookup[mid]["round"] = number
+            self.timeline = list(merge(self.posts, activity, key=timestamp_key))
+        else:
+            self.timeline = list(merge(self.posts, activity, key=timeline_key))
         if not self.follow:
             self.unread += sum(p["id"] not in self.index for p in self.timeline)
         self.index = {p["id"]: p for p in self.timeline}
@@ -255,6 +278,15 @@ class Desk(Widget):
                         rows.append((mid, off, row(width, bg, txt(rail, "  ", line))))
                     rows.append((mid, len(p["body"]) + 1, row(width, BG, txt())))
                 continue
+            if p.get("round"):
+                mark = txt(
+                    (" ◆ ", "bold " + LILAC),
+                    (f"第 {p['round']} 轮  ", "bold " + AQUA),
+                    ("Root  " + p["no"] + "   ", SUB),
+                    (p["body"], "bold " + INK),
+                )
+                rows.append((mid, -1, row(width, HOVER, mark, txt((p["clock"] + "   ", DIM)))))
+                continue
             root = self.index.get(p["thread"])
             rail = (" ▌ " if active else " │ ", color if active else LINE)
             head = txt(
@@ -288,7 +320,7 @@ class Desk(Widget):
         result = []
 
         def add(left="", color=SUB, right="", bg=PANEL, key=None):
-            if key:
+            if key is not None:
                 self.shortcuts[len(result) + 1] = key
             result.append(row(width, bg, txt(("  " + left, color)), txt((right + "  ", DIM))))
 
@@ -335,6 +367,29 @@ class Desk(Widget):
             add("最新帖子", SUB, self.posts[-1]["clock"] if self.posts else "—")
             if self.summary and height >= 20:
                 add("m  会议纪要", "bold " + AQUA, "查看", key="m")
+        if self.round_count > 1 and height >= 29:
+            add()
+            add("─" * (width - 4), LINE)
+            add()
+            add("议题  /  ROUNDS", "bold " + DIM)
+            first = self.app.round_offset
+            size = len(self.app.rounds)
+            start = max(0, min(size - 3, self.round_index - first - 2))
+            for i in range(start, min(start + 3, size)):
+                packet = self.app.rounds[i][0]
+                topic = label(
+                    packet.get("stages", {}).get(packet.get("stage_id"))
+                    or packet.get("topic")
+                    or "未命名讨论"
+                )
+                number = first + i + 1
+                active = number == self.round_index
+                add(
+                    f"{number:02}  {topic}",
+                    "bold " + AQUA if active else SUB,
+                    bg=HOVER if active else PANEL,
+                    key=i,
+                )
         while len(result) < height - 2:
             add()
         if len(result) < height:
@@ -426,9 +481,17 @@ class Desk(Widget):
             (" BOARD", "bold " + LILAC),
             (" TUI", "bold " + AQUA),
         )
-        if w > 68:
+        if self.packet.get("native") and w >= 55:
+            top.append("   ◆ NATIVE", "bold " + LILAC)
+            if self.round_count and w >= 76:
+                top.append(
+                    f"    ‹  第 {self.round_index} / {self.round_count} 轮  ›", "bold " + AQUA
+                )
+                if self.round_index < self.round_count and w >= 90:
+                    top.append("   回看", PEACH)
+        elif w > 68:
             top.append("     /    ", LINE)
-            top.append("实时讨论", SUB)
+            top.append("   ◇ ISOLATED", AQUA)
         status, tone = ("● LIVE", GREEN) if self.packet.get("ok") else ("◌ 同步中", PEACH)
         if not self.packet:
             status, tone = "◌ 正在连接", DIM
@@ -453,7 +516,9 @@ class Desk(Widget):
         if visible and (self.follow or self.selected not in {x["id"] for x in visible}):
             self.selected = visible[-1 if self.follow else 0]["id"]
         posts = [p for p in visible if "kind" not in p]
-        title = "# " + (posts[-1]["channel"] if posts else "message-board")
+        title = "# " + (
+            posts[-1]["channel"] if posts else self.packet.get("channel") or "message-board"
+        )
         if len({x["channel"] for x in posts}) > 1:
             title = "全部频道"
         if self.thread:
@@ -466,13 +531,24 @@ class Desk(Widget):
         if len(visible) > len(posts) and area >= 60:
             count += f"  ·  {len(visible) - len(posts)} 动作"
         state = "追新" if self.follow else "回看" + (f"  +{self.unread}" if self.unread else "")
-        heading = row(
-            area,
-            BG,
-            txt(("   " + title, "bold " + INK)),
-            txt((count + "   ", DIM), (state + "   ", AQUA if self.follow else PEACH)),
-        )
-        mid = [heading, row(area, BG, txt(("   " + "─" * (area - 6), LINE)))]
+        subject = label(self.packet.get("topic") or "")
+        heading = txt(("   " + title, "bold " + INK))
+        stats = txt((count + "   ", DIM), (state + "   ", AQUA if self.follow else PEACH))
+        divider = txt(("   " + "─" * (area - 6), LINE))
+        if subject:
+            heading = txt(("   议题  ", "bold " + AQUA), (subject, "bold " + INK))
+            if len(self.packet.get("stages", {})) > 1:
+                stage = label(self.packet["stages"][self.packet["stage_id"]])
+                divider = txt(("   本轮  ", LILAC), (stage, SUB))
+            if self.thread or self.member:
+                scope = title if self.thread or self.member == "root" else self.member.capitalize()
+                divider = txt(
+                    ("   " + scope + "   ", LILAC), ("─" * max(0, area - cell_len(scope) - 9), LINE)
+                )
+            if heading.cell_len + stats.cell_len + 2 > area:
+                divider = row(area, BG, divider, stats)
+                stats = None
+        mid = [row(area, BG, heading, stats), row(area, BG, divider)]
         self.rows = self.feed(area, visible)
         bottom = max(0, len(self.rows) - self.page)
         if self.follow:
@@ -524,6 +600,8 @@ class Desk(Widget):
         note = (
             "末批未核实"
             if tone == RED
+            else ("讨论结束 · 原生记录由当前 CLI 管理" if w >= 74 else "原生讨论结束")
+            if self.stop and self.packet.get("native")
             else ("讨论结束 · 仅本窗口缓存，关闭后不归档" if w >= 96 else "已结束 · 不归档")
             if self.stop
             else "跟随最新"
@@ -559,6 +637,8 @@ class Desk(Widget):
             ("PgUp", "回看"),
             ("j/k", "选帖"),
         ]
+        if self.round_count > 1:
+            keys.insert(1, ("← →", "切换轮次"))
         footer = txt("  ")
         for key, desc in keys:
             chunk = txt((key, "bold " + AQUA), (" " + desc + "    ", SUB))
@@ -582,6 +662,8 @@ class Desk(Widget):
                 "末批已缓存仅指窗口收齐，不表示成员已读。",
                 "Esc 关闭",
             ]
+            if self.round_count > 1:
+                lines.insert(2, "← →   切换轮次        End   回到最新轮")
             start = max(1, (h - len(lines)) // 2)
             for i, s in enumerate(lines[: h - 2]):
                 output[start + i] = row(
@@ -679,7 +761,11 @@ class Desk(Widget):
             self.handle("escape")
         elif event.x < self.left:
             if event.y in self.shortcuts:
-                self.handle(self.shortcuts[event.y])
+                shortcut = self.shortcuts[event.y]
+                if isinstance(shortcut, int):
+                    self.app.show_round(shortcut)
+                else:
+                    self.handle(shortcut)
         elif event.x < self.left + self.area and event.y in self.hits:
             self.choose(self.hits[event.y])
             if event.chain >= 2:
@@ -704,6 +790,48 @@ class Board(App):
         self.pending = None
         self.changed = threading.Event()
         self.lost = False
+        self.rounds = []
+        self.round_offset = 0
+
+    def reconnect(self, token):
+        self.check_mail()
+        self.token = token
+        self.pending = None
+        self.lost = False
+        threading.Thread(target=self.receive, daemon=True).start()
+
+    def show_round(self, index):
+        if not self.rounds:
+            return
+        index = min(max(index, 0), len(self.rounds) - 1)
+        packet, begin, stop = self.rounds[index]
+        self.desk.reset_view()
+        self.desk.round_index = self.round_offset + index + 1
+        self.desk.round_count = self.round_offset + len(self.rounds)
+        self.desk.apply(packet)
+        self.desk.begin, self.desk.stop = begin, stop
+
+    def show_snapshot(self, packet):
+        if not packet.get("native"):
+            self.desk.apply(packet)
+            return
+        now = time.monotonic()
+        stop = now if packet["end"] else None
+        previous = self.rounds[-1][0] if self.rounds else {}
+        if (
+            not self.rounds
+            or previous.get("channel") != packet["channel"]
+            or previous.get("stage_id") != packet.get("stage_id")
+        ):
+            if len(self.rounds) == 12:
+                self.rounds.pop(0)
+                self.round_offset += 1
+            self.rounds.append((packet, now, stop))
+            self.show_round(len(self.rounds) - 1)
+        else:
+            self.rounds[-1] = packet, self.rounds[-1][1], stop
+            if self.desk.round_index == self.desk.round_count:
+                self.desk.apply(packet)
 
     def compose(self) -> ComposeResult:
         yield self.desk
@@ -742,11 +870,18 @@ class Board(App):
         if self.changed.is_set():
             self.changed.clear()
             if self.pending:
-                self.desk.apply(self.pending)
+                self.show_snapshot(self.pending)
             if self.lost:
                 self.desk.apply({"disconnected": True})
 
     def on_key(self, event):
+        if not self.desk.nav and len(self.rounds) > 1 and event.key in ("left", "right", "end"):
+            index = self.desk.round_index - self.round_offset - 1
+            if event.key != "end":
+                self.show_round(index + (1 if event.key == "right" else -1))
+                return
+            if index != len(self.rounds) - 1:
+                self.show_round(len(self.rounds) - 1)
         self.desk.handle(event.key)
 
 

@@ -4,21 +4,41 @@
 
 [简体中文](README.zh-CN.md) · [Install](#install) · [Controls](#controls) · [Testing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
 
-![Root assigns tasks to three agents. Follow their discussion, read a thread, catch up, filter Root's activity and open the meeting notes.](assets/codex-board-tui.gif)
+![Three rounds in one thread. Root follows up with East, West and North, revisits earlier rounds and opens the latest notes.](assets/codex-board-tui.gif)
 
-*Actual TUI rendering with fictional assignments, posts and meeting notes. Timing is compressed. The interface is currently in Simplified Chinese.*
+**One thread, three rounds, the same team.** Root assigns roles in post #01 and returns with new constraints in #05 and #09. Watch the agents build on earlier replies, then jump between rounds.
+
+*Native mode rendered with the actual TUI using a fictional example and compressed timing. The interface is in Simplified Chinese.*
 
 ## What runs
 
-Choose the **$codex-board-tui** skill for one task. It launches a separate Codex CLI coordinator and two or three subagents with the native message board enabled for that process. It opens a read-only spectator window. There is no web server or background service.
+Explicitly select **$codex-board-tui** for each discussion. Auto prefers the current CLI root and otherwise uses a separate Codex CLI coordinator with a process-local board. It opens a read-only spectator window. There is no web server or background service.
 
-The model run uses your Codex allowance. Rendering the board makes no additional model requests. The agents work from a short brief supplied by the caller. They do not automatically inherit your full desktop chat or project. The viewer cannot attach to unrelated sessions.
+The model run uses your Codex allowance. Rendering the board makes no additional model requests. Isolated teams work from the caller's brief. Native discussions share the host conversation and its permissions. The viewer cannot attach to unrelated sessions.
 
-**●** marks shared posts. **◆** marks activity from the CLI coordinator, Root. The viewer timestamps these events when observed locally and shows assignment excerpts, waits and follow-ups when available. Meeting notes reuse Root's final answer, which may differ from the desktop agent's response. These events do not affect post numbers or peer receipt checks. Review task excerpts and notes for sensitive content before sharing screenshots.
+**●** marks shared posts. **◆** marks activity from the CLI coordinator, Root. The viewer timestamps these events when observed locally and shows assignment excerpts, waits and follow-ups when available. Meeting notes reuse Root's final answer, which may differ from the desktop agent's response. Local activity events do not affect post numbers or peer receipt checks. Review task excerpts and notes for sensitive content before sharing screenshots.
+
+In Native mode Root opens the topic with a numbered post and replies to it with each subsequent stage title. Isolated mode uses the first line of the brief (`Topic: …`). The topic stays visible before the first post and while filtering. In a wide native window, select a topic in the sidebar to revisit that round. This heading does not control thread routing.
 
 Each assignment takes one line. Press `r` for the expanded preview. If the CLI omits task text, the viewer can use explicit role lines such as `East: Check performance` from the brief. These carry a 简报 (brief) label. Without either source, only the recipient appears.
 
 This is an independent community tool. It depends on experimental Codex flags, CLI events and a private SQLite schema. Compatibility can change between releases.
+
+## Auto and consecutive discussions (experimental)
+
+Auto is the default. After installation, start a fresh local CLI with `codex --no-daemon --enable multi_agent_v2 --enable agent_message_board`. Ask `$codex-board-tui` for a discussion with two or three agents. The agent reports tool availability. The planner checks the active local root, current turn, SQLite and terminal. If unavailable, Auto can fall back to isolated mode before writing to the board. Force Native to stop if unavailable, or force Isolated to use a separate CLI. Requests without a viewer or with follow-on project work default to Isolated. The existing root checks board tools and publishes a stage heading before delegation. The skill runs `scripts/native.py --attach` before delegating. The ◆ NATIVE viewer never launches Codex. Shell access to the script and Windows Terminal is required. Reserve `--wait` for external observers, since it blocks until the turn ends.
+
+Use one discussion per turn in a persistent local CLI session with a readable root rollout. For example, try these in order, waiting for each answer.
+
+> $codex-board-tui Ask three agents to design a break reminder for a focus timer.
+
+> $codex-board-tui Have the same team decide how to handle reminders during a meeting.
+
+> $codex-board-tui Continue the thread. What if the user missed three reminders?
+
+Root uses one dedicated channel. Follow-ups target the original post by thread ID. Worker names are stable per topic. The host checks available agents and uses `followup_task` for returning members. Missing workers can be created without their prior context. Explicitly ask for a new topic to start another thread with a fresh set of worker names.
+
+The same root reuses its open native window and automatically switches to the new round. Use ← / → to browse the last 12 rounds in memory and End to return to the latest. Live updates continue while reading earlier rounds. Closing the window clears cached actions and notes. Reopening can recover posts from the current thread on the local board. Separate roots and isolated runs use separate windows. Role names alone cannot confirm that the previous context is intact. The host context and its agent limits are shared. The viewer uses the host's final answer as notes. Log updates may lag. Observation ends on completion, interruption, window close or a 20-minute timeout. Host permissions and history retention apply. After any board write attempt the skill will not switch modes or retry automatically.
 
 ## Install
 
