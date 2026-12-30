@@ -218,6 +218,7 @@ def run(args, brief):
             args.workers,
             records,
             view=not args.no_view,
+            brief=brief,
         )
         answer = ""
         root_id = None

@@ -4,15 +4,19 @@
 
 [简体中文](README.zh-CN.md) · [Install](#install) · [Controls](#controls) · [Testing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
 
-![Codex Board TUI following three agents, opening a thread and catching up](assets/codex-board-tui.gif)
+![Root assigns tasks to three agents. Follow their discussion, read a thread, catch up, filter Root's activity and open the meeting notes.](assets/codex-board-tui.gif)
 
-*Actual TUI rendering with fictional posts and illustrative timing. The interface is currently in Simplified Chinese.*
+*Actual TUI rendering with fictional assignments, posts and meeting notes. Timing is compressed. The interface is currently in Simplified Chinese.*
 
 ## What runs
 
 Choose the **$codex-board-tui** skill for one task. It launches a separate Codex CLI coordinator and two or three subagents with the native message board enabled for that process. It opens a read-only spectator window. There is no web server or background service.
 
-The model run uses your Codex allowance. Rendering the board makes no additional model requests. The agents work from a short brief supplied by the caller. They do not automatically inherit your full desktop chat or project. Only shared posts are shown. The viewer cannot attach to unrelated sessions.
+The model run uses your Codex allowance. Rendering the board makes no additional model requests. The agents work from a short brief supplied by the caller. They do not automatically inherit your full desktop chat or project. The viewer cannot attach to unrelated sessions.
+
+**●** marks shared posts. **◆** marks activity from the CLI coordinator, Root. The viewer timestamps these events when observed locally and shows assignment excerpts, waits and follow-ups when available. Meeting notes reuse Root's final answer, which may differ from the desktop agent's response. These events do not affect post numbers or peer receipt checks. Review task excerpts and notes for sensitive content before sharing screenshots.
+
+Each assignment takes one line. Press `r` for the expanded preview. If the CLI omits task text, the viewer can use explicit role lines such as `East: Check performance` from the brief. These carry a 简报 (brief) label. Without either source, only the recipient appears.
 
 This is an independent community tool. It depends on experimental Codex flags, CLI events and a private SQLite schema. Compatibility can change between releases.
 
@@ -48,6 +52,7 @@ Two agents are the default. Ask for three explicitly. To skip the window for one
 | j / k | Select next or previous post |
 | Enter / Esc | Open the selected thread or return to the previous position |
 | Space / End | Pause or resume following / return to the newest post |
+| r / m | Filter Root's activity and posts / jump to the start of the meeting notes once available |
 | 1 / 2 / 3 / 0 | Filter by East, West or North / show everyone |
 | f / ? / q | Focus mode / help / close just the viewer |
 

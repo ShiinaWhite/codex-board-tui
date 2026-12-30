@@ -69,6 +69,199 @@ def fill(folder, n=6, long=False):
 
 
 class Check(unittest.IsolatedAsyncioTestCase):
+    async def test_root_timeline(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td)
+            fill(db, 2)
+            with closing(sqlite3.connect(db / "state_1.sqlite")) as c, c:
+                c.execute("create table threads(id text, agent_path text)")
+                c.execute("insert into threads values('worker','/root/west')")
+            m = live.Monitor(3)
+            events = [
+                dict(type="thread.started", thread_id="test"),
+                dict(type="item.started", item=dict(tool="spawn_agent")),
+                dict(
+                    type="item.completed",
+                    item=dict(
+                        tool="spawn_agent",
+                        sender_thread_id="test",
+                        receiver_thread_ids=["worker"],
+                        prompt="核实数据来源\x1b" * 30,
+                    ),
+                ),
+                dict(type="item.started", item=dict(tool="wait_agent")),
+            ]
+            m.activity.observe(events, "test")
+            m.poll(db, "test", 1)
+            self.assertTrue(m.latest["waiting"])
+            self.assertEqual(m.latest["activity"][1]["target"], "West")
+            self.assertEqual(len(m.latest["activity"][1]["text"]), 116)
+            app = Board()
+            async with app.run_test(size=(132, 38)) as pilot:
+                d = app.desk
+                d.apply(m.latest)
+                await pilot.pause()
+                self.assertIn("等待中", d.render().plain)
+                await pilot.click(d, offset=(5, 9))
+                self.assertEqual(d.member, "root")
+                self.assertNotIn("\x1b", d.render().plain)
+                self.assertIn("核实数据来源", d.render().plain)
+                await pilot.press("enter")
+                self.assertIsNone(d.thread)
+                events.extend(
+                    [
+                        dict(type="item.completed", item=dict(tool="wait_agent")),
+                        dict(
+                            type="item.completed",
+                            item=dict(
+                                tool="followup_task",
+                                receiver_thread_ids=["worker"],
+                                prompt="private",
+                            ),
+                        ),
+                        dict(
+                            type="item.completed",
+                            item=dict(type="agent_message", phase="commentary", text="private"),
+                        ),
+                        dict(type="item.completed", item=dict(type="reasoning", text="private")),
+                        dict(
+                            type="item.completed",
+                            item=dict(
+                                sender_thread_id="worker",
+                                type="agent_message",
+                                phase="final_answer",
+                                text="private",
+                            ),
+                        ),
+                        dict(
+                            type="item.completed",
+                            item=dict(
+                                type="agent_message",
+                                phase="final_answer",
+                                text="结论\n" + "中文讨论记录" * 600,
+                            ),
+                        ),
+                    ]
+                )
+                m.activity.observe(events, "test")
+                m.poll(db, "test", 1, True)
+                packet = m.latest
+                self.assertNotIn("private", json.dumps(packet))
+                self.assertEqual(
+                    [a["kind"] for a in packet["activity"]],
+                    ["open", "assign", "wait", "followup", "summary"],
+                )
+                self.assertEqual(len(packet["posts"]), 2)
+                packet["posts"][0]["author"] = "/root"
+                d.apply(packet)
+                await pilot.pause()
+                self.assertEqual(len(d.filtered), 6)
+                self.assertEqual(d.index["1"]["no"], "#01")
+                await pilot.press("j", "enter")
+                self.assertEqual(d.thread, "1")
+                await pilot.press("escape")
+                self.assertEqual(d.member, "root")
+                await pilot.click(d, offset=(4, 19))
+                self.assertEqual(d.selected, d.summary["id"])
+                self.assertIn("结论", d.render().plain)
+                await pilot.press("1", "m")
+                for width in (80, 132, 160):
+                    await pilot.resize_terminal(width, 30)
+                    await pilot.pause()
+                    lines = d.render().plain.splitlines()
+                    self.assertEqual([cell_len(line) for line in lines], [width] * 30)
+                    self.assertIn("会议纪要", lines[3])
+                await pilot.click(d, offset=(4, 10))
+                self.assertEqual(d.member, "east")
+                await pilot.press("0", "r", "escape")
+                self.assertTrue(d.follow)
+
+    def test_root_missing_fields(self):
+        a = live.RootActivity()
+        events = [
+            dict(type="item.completed", item=dict(tool="spawn_agent", status="failed")),
+            dict(type="item.completed", item=dict(tool="spawn_agent", receiver_thread_ids=["id"])),
+        ]
+        a.observe(events, "root")
+        a.observe(events, "root")
+        with tempfile.TemporaryDirectory() as td:
+            actions = a.snapshot(Path(td))
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0]["target"], "成员")
+            self.assertFalse(actions[0]["text"])
+
+    def test_root_roles_from_brief(self):
+        a = live.RootActivity()
+        a.roles = live.brief_roles(
+            "只读。East 评估新用户发现性，West 评估阅读打扰，North 评估证据和额度。"
+        )
+        self.assertEqual(
+            a.roles, dict(East="评估新用户发现性", West="评估阅读打扰", North="评估证据和额度")
+        )
+        self.assertEqual(
+            live.brief_roles("East: design\nWest: cost\nEast: quality\nNo SQL"),
+            {"East": "", "West": "cost"},
+        )
+        a.names["id"] = "East"
+        a.observe(
+            [
+                dict(
+                    type="item.completed",
+                    item=dict(tool="spawn_agent", receiver_thread_ids=["id"], prompt=None),
+                )
+            ],
+            "root",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(a.snapshot(Path(td))[0]["text"], "简报 · 评估新用户发现性")
+
+    async def test_root_summary_does_not_interrupt_reading(self):
+        app = Board()
+        async with app.run_test(size=(80, 20)) as pilot:
+            d = app.desk
+            with tempfile.TemporaryDirectory() as td:
+                db = Path(td)
+                fill(db, 4, True)
+                m = live.Monitor(3)
+                a = m.activity
+                a.names["id"] = "East"
+                events = [
+                    dict(
+                        type="item.completed",
+                        item=dict(
+                            tool="spawn_agent", receiver_thread_ids=["id"], prompt="长任务" * 40
+                        ),
+                    )
+                ]
+                a.observe(events, "test")
+                m.poll(db, "test", 3)
+                d.apply(m.latest)
+                await pilot.pause()
+                self.assertEqual(sum(r[0] == "root:0" for r in d.rows), 1)
+                await pilot.press("pageup")
+                old = (d.selected, d.bookmark)
+                events.append(
+                    dict(
+                        type="item.completed",
+                        item=dict(
+                            type="agent_message",
+                            phase="final_answer",
+                            text="## 纪要\n**共识** [bold]字面内容[/]",
+                        ),
+                    )
+                )
+                a.observe(events, "test")
+                m.poll(db, "test", 3, True)
+                d.apply(m.latest)
+                await pilot.pause()
+                self.assertEqual(old, (d.selected, d.bookmark))
+                self.assertEqual(d.unread, 1)
+                await pilot.press("m")
+                self.assertIn("共识 [bold]字面内容[/]", d.render().plain)
+                self.assertNotIn("**", d.render().plain)
+                await pilot.press("r")
+                self.assertGreater(sum(r[0] == "root:0" for r in d.rows), 1)
+
     async def test_reading(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td)

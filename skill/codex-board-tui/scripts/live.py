@@ -1,12 +1,14 @@
 """Optional observer. All model work and terminal I/O have separate lifetimes."""
 
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
 import threading
 import time
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -36,6 +38,93 @@ def read_posts(db, root, after):
     return posts
 
 
+def member_names(db, ids):
+    """Resolve only children spawned in this run. Never infer roles from spawn order."""
+    names = {}
+    paths = list(db.glob("state_*.sqlite"))
+    if len(paths) != 1:
+        return names
+    with closing(sqlite3.connect(paths[0].as_uri() + "?mode=ro", uri=True, timeout=0.05)) as c:
+        for child in ids:
+            row = c.execute("SELECT agent_path FROM threads WHERE id=?", (child,)).fetchone()
+            if row and row[0] in ("/root/east", "/root/west", "/root/north"):
+                names[child] = row[0].split("/")[-1].capitalize()
+    return names
+
+
+def brief_roles(brief):
+    """Extract only explicit, short, named role clauses. Skip ambiguous assignments."""
+    roles = {}
+    for clause in re.split(r"[\n，,。；;]", brief):
+        match = re.fullmatch(
+            r"(east|west|north)\s*(?:[:：]\s*|(?=负责|评估|评审|检查))(.{1,80})",
+            clause.strip(),
+            re.I,
+        )
+        if match:
+            name = match[1].capitalize()
+            roles[name] = match[2].strip() if name not in roles else ""
+    return roles
+
+
+class RootActivity:
+    """Allowlisted coordinator events. No tool dumps, reasoning or child transcripts."""
+
+    def __init__(self):
+        self.items = []
+        self.names = {}
+        self.roles = {}
+        self.waiting = False
+        self.cursor = 0
+
+    def observe(self, events, root):
+        # One reader appends complete JSON events. Only the polling thread builds snapshots.
+        for event in events[self.cursor :]:
+            self.cursor += 1
+            kind = event.get("type")
+            item = event.get("item") or {}
+            tool = item.get("tool")
+            if item.get("sender_thread_id") not in (None, root):
+                continue
+            stamp = datetime.now(UTC).isoformat()
+            if kind == "thread.started":
+                self.items.append(("open", stamp, (), ""))
+            elif tool in ("wait", "wait_agent") and kind in ("item.started", "item.completed"):
+                self.waiting = kind == "item.started"
+                if self.waiting and (not self.items or self.items[-1][0] != "wait"):
+                    self.items.append(("wait", stamp, (), ""))
+            elif kind == "item.completed":
+                if tool in ("spawn_agent", "followup_task"):
+                    if item.get("status") in ("failed", "error"):
+                        continue
+                    targets = tuple(item.get("receiver_thread_ids") or ())
+                    action = "assign" if tool == "spawn_agent" else "followup"
+                    # Show only a short preview of the task, never a private follow-up.
+                    prompt = item.get("prompt") if action == "assign" else None
+                    preview = " ".join(prompt.split()) if isinstance(prompt, str) else ""
+                    if len(preview) > 116:
+                        preview = preview[:115] + "…"
+                    self.items.append((action, stamp, targets, preview))
+                elif item.get("type") == "agent_message" and item.get("phase") == "final_answer":
+                    if isinstance(item.get("text"), str) and item["text"].strip():
+                        self.items.append(("summary", stamp, (), item["text"]))
+
+    def snapshot(self, db):
+        missing = {t for _, _, targets, _ in self.items for t in targets if t not in self.names}
+        if missing:
+            try:
+                self.names.update(member_names(db, missing))
+            except (sqlite3.Error, OSError):
+                pass
+        actions = []
+        for kind, stamp, targets, text in self.items:
+            target = " · ".join(self.names.get(t, "成员") for t in targets)
+            if kind == "assign" and not text and self.roles.get(target):
+                text = "简报 · " + self.roles[target]
+            actions.append(dict(kind=kind, stamp=stamp, target=target, text=text))
+        return actions
+
+
 class Monitor:
     """At most one pending immutable snapshot. A slow client skips frames, never posts."""
 
@@ -47,6 +136,7 @@ class Monitor:
         self.result = dict(state="connecting", live_counts=[])
         self.cache = {}
         self.cursor = 0
+        self.activity = RootActivity()
 
     def start(self, open_window=True):
         import link_pipe as pipe
@@ -112,6 +202,7 @@ class Monitor:
                         state="complete" if packet["ok"] else "unconfirmed",
                         cached=n,
                         final_ack=True,
+                        root_actions=[a["kind"] for a in packet["activity"]],
                     )
                     break
                 counts = self.result["live_counts"]
@@ -144,6 +235,8 @@ class Monitor:
             expected=self.expected,
             joined=children,
             root=bool(root),
+            activity=self.activity.snapshot(db),
+            waiting=self.activity.waiting and not end,
             end=end,
             ok=ok,
         )
@@ -157,12 +250,13 @@ class Monitor:
         return self.result
 
 
-def execute(cmd, folder, env, prompt, db, workers, records, view=True, timeout=1200):
+def execute(cmd, folder, env, prompt, db, workers, records, view=True, timeout=1200, brief=""):
     monitor = None
     report = {"state": "disabled"}
     if view:
         try:
             monitor = Monitor(workers)
+            monitor.activity.roles = brief_roles(brief)
             monitor.start()
         except Exception as err:
             monitor = None
@@ -211,6 +305,7 @@ def execute(cmd, folder, env, prompt, db, workers, records, view=True, timeout=1
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(cmd, timeout)
                     if monitor:
+                        monitor.activity.observe(events, root)
                         monitor.poll(db, root, len(children))
                     received.wait(0.32)
                     received.clear()
@@ -224,6 +319,7 @@ def execute(cmd, folder, env, prompt, db, workers, records, view=True, timeout=1
             )
     finally:
         if monitor:
+            monitor.activity.observe(events, root)
             monitor.poll(db, root, len(children), end=True, success=success)
             report = monitor.finish()
     return proc.returncode, events, report
