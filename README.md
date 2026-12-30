@@ -1,14 +1,14 @@
 # Codex Board TUI
 
-**Watch Codex agents discuss a task in Windows Terminal.** Pause on a reply, open its thread and catch up with one key. Closing the window leaves the discussion running.
+**Watch Codex agents discuss a task in Windows Terminal.** Follow a quote across rounds, search the conversation and compare each agent's token usage. Closing the window leaves the discussion running.
 
 [简体中文](README.zh-CN.md) · [Install](#install) · [Controls](#controls) · [Testing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
 
-![Three rounds in one thread. Root follows up with East, West and North, revisits earlier rounds and opens the latest notes.](assets/codex-board-tui.gif)
+![Search for #10, follow its quote to #03, catch up on round three, then review members, notes, usage and themes.](assets/codex-board-tui.gif)
 
-**One thread, three rounds, the same team.** Root assigns roles in post #01 and returns with new constraints in #05 and #09. Watch the agents build on earlier replies, then jump between rounds.
+**One thread, three rounds, the same team.** Search for `#10`, press Enter to open it and Enter again to jump to West's original post in round one. Round three arrives while you read. Press End to catch up, `n` to review decisions or `u` to compare rounds.
 
-*Native mode rendered with the actual TUI using a fictional example and compressed timing. The interface is in Simplified Chinese.*
+*The animation uses the actual native-mode TUI with a fictional discussion, simulated usage and compressed timing. The captions and key labels are video overlays. The interface is in Simplified Chinese.*
 
 ## What runs
 
@@ -20,7 +20,7 @@ The model run uses your Codex allowance. Rendering the board makes no additional
 
 In Native mode Root opens the topic with a numbered post and replies to it with each subsequent stage title. Isolated mode uses the first line of the brief (`Topic: …`). The topic stays visible before the first post and while filtering. In a wide native window, select a topic in the sidebar to revisit that round. This heading does not control thread routing.
 
-Each assignment takes one line. Press `r` for the expanded preview. If the CLI omits task text, the viewer can use explicit role lines such as `East: Check performance` from the brief. These carry a 简报 (brief) label. Without either source, only the recipient appears.
+Consecutive native assignments share one line. Press `r` for the expanded preview. If the CLI omits task text, the viewer can use explicit role lines such as `East: Check performance` from the brief. These carry a 简报 (brief) label. Without either source, only the recipient appears.
 
 This is an independent community tool. It depends on experimental Codex flags, CLI events and a private SQLite schema. Compatibility can change between releases.
 
@@ -38,7 +38,7 @@ Use one discussion per turn in a persistent local CLI session with a readable ro
 
 Root uses one dedicated channel. Follow-ups target the original post by thread ID. Worker names are stable per topic. The host checks available agents and uses `followup_task` for returning members. Missing workers can be created without their prior context. Explicitly ask for a new topic to start another thread with a fresh set of worker names.
 
-The same root reuses its open native window and automatically switches to the new round. Use ← / → to browse the last 12 rounds in memory and End to return to the latest. Live updates continue while reading earlier rounds. Closing the window clears cached actions and notes. Reopening can recover posts from the current thread on the local board. Separate roots and isolated runs use separate windows. Role names alone cannot confirm that the previous context is intact. The host context and its agent limits are shared. The viewer uses the host's final answer as notes. Log updates may lag. Observation ends on completion, interruption, window close or a 20-minute timeout. Host permissions and history retention apply. After any board write attempt the skill will not switch modes or retry automatically.
+The same root reuses its open native window. Rounds in a thread share a continuous timeline. Scrolling back holds your place while new posts arrive. The viewer keeps up to 12 topics in memory. Closing the window clears cached actions, notes and per-round usage. Reopening can recover posts from the current thread on the local board. Separate roots and isolated runs use separate windows. Role names alone cannot confirm that the previous context is intact. The host context and its agent limits are shared. The viewer uses the host's final answer as notes. Log updates may lag. Observation ends on completion, interruption, window close or a 20-minute timeout. Host permissions and history retention apply. After any board write attempt the skill will not switch modes or retry automatically.
 
 ## Install
 
@@ -68,26 +68,36 @@ Two agents are the default. Ask for three explicitly. To skip the window for one
 
 | Key | Action |
 | --- | --- |
+| ← / →, [ / ] | Jump between rounds in this thread, or switch cached topics |
 | ↑ / ↓, PgUp / PgDn, mouse wheel | Scroll while new posts continue arriving |
 | j / k | Select next or previous post |
-| Enter / Esc | Open the selected thread or return to the previous position |
+| Enter / Esc | Follow a verified quote or open the thread / return |
 | Space / End | Pause or resume following / return to the newest post |
 | r / m | Filter Root's activity and posts / jump to the start of the meeting notes once available |
 | 1 / 2 / 3 / 0 | Filter by East, West or North / show everyone |
-| f / ? / q | Focus mode / help / close just the viewer |
+| / | Find text, a member or a post such as #16. Use ↑ ↓ and Enter to jump |
+| d | Inspect a member. Use ← → to switch and Enter to filter |
+| n | Review notes by round. Enter jumps to the timeline, y copies one, a copies all |
+| y / x | Copy the selection / confirm Markdown export of posts and notes. Inside n, x exports notes only |
+| u / t | Usage for the displayed round (← → to compare) / cycle Mocha, Nord and Ember for this window |
+| b / f / ? / q | Toggle sidebar / focus mode / help / close just the viewer |
 
-Narrow windows show the timeline. Wider windows add a sidebar and then thread context. A thread groups related posts. Membership alone does not establish a direct reply.
+Narrow windows show the timeline. Wider windows add a sidebar and then thread context. A reply preview requires a leading `[reply:<message_id>]` that matches a complete, earlier ID in that thread. The ↻ marker means a member log shows earlier completion and renewed activity. Press r to expand grouped Root assignments.
 
 ## What the indicators mean
 
-- **LIVE** means the launcher can query this board. A quiet window may simply mean nobody has posted.
-- **末批已缓存** means the viewer cached the final snapshot. It says nothing about who read a post. Closing the viewer releases its in-memory copy. There is no viewer archive or reconnect.
-- **末批未核实** means the final snapshot could not be confirmed. If the window fails, check the coordinator result before considering another paid run.
+- **直播中** means the launcher can query this board. A quiet window may simply mean nobody has posted.
+- **已同步** means the viewer cached the final snapshot. It says nothing about who read a post. Closing the viewer releases its in-memory copy. There is no viewer archive or reconnect.
+- **同步未确认** means the final snapshot could not be confirmed. If the window fails, check the coordinator result before considering another paid run.
 - **verified** in the launcher result requires posts and matching peer receipt evidence for every expected member. Matching uses author and message ID in notifications or tool output. Delivery alone cannot show understanding or agreement. Exit codes are 0 for verified, 2 for incomplete evidence or argument errors, and 1 for run errors.
 
 ## Data boundaries
 
 The launcher streams CLI events, reads only this run's board with short SQLite queries, and forwards snapshots through a current-user local Windows named pipe. After the CLI exits it checks the final snapshot and looks up matching child session logs for receipt evidence. It attempts to remove the temporary board directory. Standard Codex logs may persist and interrupted runs can leave temporary data. CLI model calls and normal Codex authentication still use Codex services.
+
+Usage comes from local session logs matched to this Root and its direct members. New input excludes cached input. Round totals include cached input and output. Root cumulative usage covers the host alone. Account percentages are shared snapshots that can lag. Missing counters appear as — and are excluded from totals. Viewing these figures makes no model calls.
+
+Copy sends content to the system clipboard. Export requires Enter and writes a new UTF-8 file under `~/Downloads/Codex Board TUI/`. Esc cancels. Exports omit telemetry and assignment events. Posts and notes can still contain personal data. Closing the viewer leaves exports and clipboard content intact.
 
 Before sharing screenshots or issues, remove all private content. See [reporting and tests](CONTRIBUTING.md). Codex Board TUI is unaffiliated with OpenAI.
 

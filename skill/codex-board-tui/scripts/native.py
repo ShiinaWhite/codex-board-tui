@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import UUID, uuid5
 
 from live import Monitor, brief_roles, read_posts
+from signals import Tracker
 
 
 def board_channel(root):
@@ -139,6 +140,9 @@ class NativeSession:
         self.monitor.aliases = {"/root/" + v: k for k, v in all_members.items()}
         self.monitor.stages = {r["id"]: r["title"] for r in rounds}
         self.monitor.thread = self.thread
+        self.monitor.tracker = Tracker(
+            self.home, self.db, root, {"/root/" + v: k for k, v in self.members.items()}, self.turn
+        )
         previous = {r["author"] for r in posts if r["thread"] == self.thread}
         self.reuse = [k for k, v in self.members.items() if "/root/" + v in previous]
         self.monitor.activity.roles = roles
@@ -344,7 +348,7 @@ def bind(channel, workers, brief):
 
 
 def inbox(root):
-    return uuid5(UUID(root), "codex-board-tui/native/v3").hex
+    return uuid5(UUID(root), "codex-board-tui/native/v4").hex
 
 
 def terminal(token):
@@ -422,6 +426,17 @@ def terminal(token):
                     previous = viewer.rounds[-1][0]
                     if previous.get("thread_id") == session.thread:
                         session.monitor.past = previous["activity"]
+                        session.monitor.prior_usage = previous.get("usage_history", []) + [
+                            dict(
+                                stage=previous["stage_id"],
+                                expected=previous["expected"],
+                                usage=previous.get("metrics", {}).get("usage", {}),
+                            )
+                        ]
+                        session.monitor.activity.roles = {
+                            **previous.get("roles", {}),
+                            **session.monitor.activity.roles,
+                        }
                 last = session.turn
                 number += 1
                 viewer.call_from_thread(viewer.reconnect, session.monitor.start(False))

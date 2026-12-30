@@ -1,6 +1,7 @@
 """Optional observer. All model work and terminal I/O have separate lifetimes."""
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -10,6 +11,8 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+
+from signals import Tracker
 
 
 def read_posts(db, root, after, channel=None):
@@ -149,6 +152,8 @@ class Monitor:
         self.topic = topic
         self.thread = None
         self.stages = {}
+        self.tracker = None
+        self.prior_usage = []
         self.past = []
         self.aliases = {}
         self.latest = None
@@ -256,7 +261,11 @@ class Monitor:
                 ok = success
             except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError):
                 pass
+        metrics = self.tracker.poll(end) if self.tracker else {}
         snapshot = dict(
+            metrics=metrics,
+            usage_history=self.prior_usage,
+            roles=self.activity.roles.copy(),
             posts=list(self.cache.values()),
             native=self.channel is not None,
             channel=self.channel,
@@ -269,7 +278,11 @@ class Monitor:
             expected=self.expected,
             joined=children,
             root=bool(root),
-            activity=self.past + self.activity.snapshot(db),
+            activity=self.past
+            + [
+                dict(a, stage_id=next(reversed(self.stages), None))
+                for a in self.activity.snapshot(db)
+            ],
             waiting=self.activity.waiting and not end,
             end=end,
             ok=ok,
@@ -339,6 +352,14 @@ def execute(cmd, folder, env, prompt, db, workers, records, view=True, timeout=1
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(cmd, timeout)
                     if monitor:
+                        if root and monitor.tracker is None:
+                            paths = {"/root/" + n: n for n in ("east", "west", "north")[:workers]}
+                            monitor.tracker = Tracker(
+                                os.environ.get("CODEX_HOME") or Path.home() / ".codex",
+                                db,
+                                root,
+                                paths,
+                            )
                         monitor.activity.observe(events, root)
                         monitor.poll(db, root, len(children))
                     received.wait(0.32)

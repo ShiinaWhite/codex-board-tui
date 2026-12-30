@@ -9,6 +9,7 @@ from datetime import datetime
 from functools import lru_cache
 from heapq import merge
 
+import reading
 from rich.cells import cell_len
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -34,6 +35,62 @@ ACTIONS = {
     "wait": "等待成员反馈",
     "summary": "会议纪要",
 }
+THEMES = [
+    ("Mocha", ()),
+    (
+        "Nord",
+        (
+            "#262e3c",
+            "#19202b",
+            "#202835",
+            "#36445a",
+            "#e5edf6",
+            "#c9d6e3",
+            "#99abc0",
+            "#4d6078",
+            "#88c0d0",
+            "#81a1c1",
+            "#b2bff3",
+            "#a3d69f",
+            "#ebcb8b",
+            "#ef8183",
+        ),
+    ),
+    (
+        "Ember",
+        (
+            "#211c1b",
+            "#120f0f",
+            "#191515",
+            "#41302e",
+            "#f9e9d4",
+            "#e0ccb4",
+            "#b39c91",
+            "#61463e",
+            "#ffc278",
+            "#89c9dc",
+            "#ed9b92",
+            "#a9d398",
+            "#f5a36b",
+            "#fd8686",
+        ),
+    ),
+]
+
+
+@lru_cache(maxsize=300)
+def recolor(style, table):
+    if not isinstance(style, str):
+        return style
+    for color, value in zip(
+        (BG, BASE, PANEL, HOVER, INK, SUB, DIM, LINE, AQUA, BLUE, LILAC, GREEN, PEACH, RED),
+        table,
+        strict=True,
+    ):
+        style = style.replace(color, value)
+    return style
+
+
 CONTROL = re.compile(
     r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff\ud800-\udfff]"
 )
@@ -149,6 +206,8 @@ class Desk(Widget):
     def __init__(self):
         super().__init__()
         self.round_index = self.round_count = 0
+        self.theme_index = 0
+        self.hide_sidebar = False
         self.reset_view()
 
     def reset_view(self):
@@ -163,7 +222,6 @@ class Desk(Widget):
         self.thread = None
         self.member = None
         self.focus_mode = False
-        self.nav = False
         self.follow = True
         self.bookmark = None
         self.history = []
@@ -171,9 +229,24 @@ class Desk(Widget):
         self.rows = []
         self.hits = {}
         self.shortcuts = {}
+        self.left = self.area = 0
         self.page = 1
         self.top_line = 0
         self.stalled = False
+        self.panel = None
+        self.choice = 0
+        self.scroll = 0
+        self.query = ""
+        self.toast = None
+        self.pulse = {}
+        self.jump_back = []
+        self.stages = []
+        self.notes = []
+        self.pinned = None
+        self.quote_hits = {}
+        self.state = {}
+        self.confirm = None
+        self.max_scroll = 0
 
     def apply(self, packet):
         if packet.get("disconnected"):
@@ -202,6 +275,14 @@ class Desk(Widget):
             )
             for i, p in enumerate(packet["posts"], 1)
         ]
+        seen = {}
+        for post in self.posts:
+            reading.resolve(post, seen)
+            if post.get("quote"):
+                post["source_no"] = seen[post["quote"]]["no"]
+            if self.packet and post["id"] not in self.index and not packet["end"]:
+                self.pulse[post["id"]] = time.monotonic() + 0.65
+            seen[post["id"]] = post
         activity = []
         for i, a in enumerate(packet.get("activity", [])):
             if a["kind"] not in ACTIONS:
@@ -212,6 +293,7 @@ class Desk(Widget):
                     kind=a["kind"],
                     who="root",
                     thread=None,
+                    stage_id=a.get("stage_id"),
                     target=label(a["target"]),
                     body=display(plain(a["text"]).strip()),
                     clock=local_time(a["stamp"]),
@@ -228,7 +310,26 @@ class Desk(Widget):
             self.timeline = list(merge(self.posts, activity, key=timestamp_key))
         else:
             self.timeline = list(merge(self.posts, activity, key=timeline_key))
-        if not self.follow:
+        self.stages = [seen[k] for k in packet.get("stages", {}) if k in seen]
+        self.notes = []
+        number = 1
+        for item in self.timeline:
+            number = item.get("round", number)
+            chapter = seen.get(item.get("stage_id"), {}).get("round", number)
+            item["stage"] = chapter
+            item["heading"] = (
+                self.stages[chapter - 1]["body"]
+                if 0 < chapter <= len(self.stages)
+                else label(packet.get("topic") or "本场讨论")
+            )
+            if item.get("kind") == "summary":
+                self.notes.append(item)
+        if self.stages:
+            self.round_count = len(self.stages)
+            if self.follow:
+                self.round_index = self.round_count
+        self.state = packet.get("metrics", {}).get("phases", {})
+        if not self.follow or self.panel:
             self.unread += sum(p["id"] not in self.index for p in self.timeline)
         self.index = {p["id"]: p for p in self.timeline}
         for p in self.timeline:
@@ -247,11 +348,37 @@ class Desk(Widget):
     def feed(self, width, visible):
         rows = []
         channels = len({p["channel"] for p in self.posts}) > 1
+        grouped = {}
+        if self.packet.get("native") and not self.member:
+            group = []
+            for item in visible:
+                if item.get("kind") not in ("assign", "followup"):
+                    group = []
+                    continue
+                if group and (group[-1]["kind"], group[-1]["stage"]) != (
+                    item["kind"],
+                    item["stage"],
+                ):
+                    group = []
+                group.append(item)
+                grouped[item["id"]] = group
         for p in visible:
             who, mid = p["who"], p["id"]
             color = COLORS.get(who, LILAC)
             active = mid == self.selected
             bg = HOVER if active else BG
+            if mid in grouped:
+                group = grouped[mid]
+                if p != group[0]:
+                    continue
+                head = txt(
+                    ("  ◆ Root   ", "bold " + LILAC),
+                    ("分配任务" if p["kind"] == "assign" else "↻ 追加任务", SUB),
+                )
+                for x in group:
+                    head.append("   " + x["target"], "bold " + COLORS.get(x["target"].lower(), INK))
+                rows.append((mid, -1, row(width, bg, head, txt((p["clock"] + "   ", DIM)))))
+                continue
             if "kind" in p:
                 summary = p["kind"] == "summary"
                 rail = (" ▌ " if active else " │ ", LILAC if active or summary else LINE)
@@ -288,15 +415,34 @@ class Desk(Widget):
                 rows.append((mid, -1, row(width, HOVER, mark, txt((p["clock"] + "   ", DIM)))))
                 continue
             root = self.index.get(p["thread"])
-            rail = (" ▌ " if active else " │ ", color if active else LINE)
+            fresh = self.pulse.get(mid, 0) > time.monotonic()
+            rail = (" ▌ " if active or fresh else " │ ", color if active or fresh else LINE)
             head = txt(
                 rail, ("● ", color), (who.capitalize(), "bold " + color), ("   " + p["no"], DIM)
             )
             if channels:
                 head.append("  #" + p["channel"], AQUA)
-            if root and root["id"] != mid:
+            if p.get("quote"):
+                q = self.index[p["quote"]]
+                head.append(
+                    "   ↳  " + q["no"] + "  " + q["who"].capitalize(), COLORS.get(q["who"], AQUA)
+                )
+            elif not self.packet.get("stage_id") and root and root["id"] != mid:
                 head.append("   ↳  同串 " + root["no"] + "  " + root["who"].capitalize(), SUB)
             rows.append((mid, -1, row(width, bg, head, txt((p["clock"] + "   ", DIM)))))
+            if p.get("quote"):
+                railcolor = COLORS.get(q["who"], AQUA)
+                rows.append(
+                    (
+                        mid,
+                        -2,
+                        row(
+                            width,
+                            bg,
+                            txt(rail, ("  ╭  ", railcolor), (q["body"].replace("\n", " "), DIM)),
+                        ),
+                    )
+                )
             for off, line in wrap(p["body"], max(4, width - 8)):
                 rows.append((mid, off, row(width, bg, txt(rail, "  ", (line, INK)))))
             rows.append((mid, len(p["body"]) + 1, row(width, BG, txt())))
@@ -316,156 +462,477 @@ class Desk(Widget):
             return "主持中" if self.packet.get("joined") else "筹备中"
         return "连接中"
 
+    def status(self, name):
+        phase = self.state.get(name)
+        busy = ("◜", "◝", "◞", "◟")[int(time.monotonic() * 4) % 4]
+        if phase == "running" and not self.stop:
+            return busy + " 执行中", AQUA
+        if phase == "finished":
+            return "✓ 已完成", GREEN
+        if phase in ("error", "stopped"):
+            return "! 已中断", RED
+        latest = self.packet.get("activity", [])[self.packet.get("past_count", 0) :]
+        action = next((a for a in reversed(latest) if a.get("target", "").lower() == name), None)
+        if any(p["who"] == name and p["stage"] == max(1, self.round_count) for p in self.posts):
+            return "● 已发帖", GREEN
+        if action:
+            return ("↻ 已追加" if action["kind"] == "followup" else "◇ 已分配"), PEACH
+        return ("· 未确认", DIM) if self.stop else ("· 待命", DIM)
+
     def navigation(self, width, height):
         result = []
 
-        def add(left="", color=SUB, right="", bg=PANEL, key=None):
+        def add(left="", color=SUB, right="", bg=PANEL, key=None, rc=DIM):
             if key is not None:
                 self.shortcuts[len(result) + 1] = key
-            result.append(row(width, bg, txt(("  " + left, color)), txt((right + "  ", DIM))))
+            result.append(row(width, bg, txt(("  " + left, color)), txt((right + "  ", rc))))
 
         add()
-        add("会话  /  BOARD", "bold " + DIM)
-        add()
+        add("工作区", "bold " + DIM, "BOARD")
         add(
-            "◆ 全部动态",
-            "bold " + AQUA if not self.member else SUB,
-            str(len(self.timeline)),
-            HOVER if not self.member and not self.thread else PANEL,
-            key="0",
+            "◆ 讨论现场",
+            "bold " + AQUA,
+            str(len(self.posts)),
+            HOVER if not self.member else PANEL,
+            "0",
         )
-        add("  讨论串", SUB, str(len({p["thread"] for p in self.posts})))
-        add()
-        add("团队  /  TEAM", "bold " + DIM)
-        add()
+        add("▤ 会议纪要", SUB, str(len(self.notes)), key="n")
         add(
-            "r  ◆ Root",
-            "bold " + LILAC,
-            self.phase,
+            "◇ 主持记录",
+            SUB,
+            str(len(self.timeline) - len(self.posts)),
             HOVER if self.member == "root" else PANEL,
-            key="r",
+            "r",
         )
+        add("◷ 用量", SUB, "u", key="u")
+        add("─" * (width - 4), LINE)
+        add(
+            "团队",
+            "bold " + DIM,
+            f"{self.packet.get('joined', 0)} / {self.packet.get('expected', 3)}",
+        )
+        add(
+            "r  ◆ Root", "bold " + LILAC, self.phase, HOVER if self.member == "root" else PANEL, "r"
+        )
+        verbose = height >= 29 and bool(self.packet.get("roles") or self.packet.get("native"))
         for i, name in enumerate(NAMES[: self.packet.get("expected", 3)], 1):
             num = sum(p["who"] == name for p in self.posts)
+            status, tone = self.status(name)
+            bg = HOVER if self.member == name else PANEL
+            returning = name in self.packet.get("metrics", {}).get("returning", [])
             add(
-                f"{i}  ● {name.capitalize()}",
+                f"{i}  " + ("↻ " if returning else "● ") + name.capitalize(),
                 "bold " + COLORS[name],
-                str(num) if num else "·",
-                HOVER if self.member == name else PANEL,
-                key=str(i),
+                status,
+                bg,
+                str(i),
+                tone,
             )
-        if height >= 19:
-            add()
-            add("─" * (width - 4), LINE)
-            add()
-            add("本场动态", DIM)
-            add(
-                "子代理",
-                SUB,
-                f"{self.packet.get('joined', 0)} / {self.packet.get('expected', '–')}",
-            )
-            add("最新帖子", SUB, self.posts[-1]["clock"] if self.posts else "—")
-            if self.summary and height >= 20:
-                add("m  会议纪要", "bold " + AQUA, "查看", key="m")
-        if self.round_count > 1 and height >= 29:
-            add()
-            add("─" * (width - 4), LINE)
-            add()
-            add("议题  /  ROUNDS", "bold " + DIM)
-            first = self.app.round_offset
-            size = len(self.app.rounds)
-            start = max(0, min(size - 3, self.round_index - first - 2))
-            for i in range(start, min(start + 3, size)):
-                packet = self.app.rounds[i][0]
-                topic = label(
-                    packet.get("stages", {}).get(packet.get("stage_id"))
-                    or packet.get("topic")
-                    or "未命名讨论"
-                )
-                number = first + i + 1
-                active = number == self.round_index
+            if verbose:
+                role = label(self.packet.get("roles", {}).get(name.capitalize(), ""))
                 add(
-                    f"{number:02}  {topic}",
-                    "bold " + AQUA if active else SUB,
-                    bg=HOVER if active else PANEL,
-                    key=i,
+                    "   " + (role or ("原成员" if returning else "成员")),
+                    DIM,
+                    f"{num} 帖",
+                    bg,
+                    str(i),
                 )
+        if height >= 19:
+            add("─" * (width - 4), LINE)
+            add("议题  /  ROUNDS", "bold " + DIM, str(len(self.stages) or 1))
+            current = max(0, self.round_index - 1)
+            if self.stages:
+                limit = max(1, min(5, (height - len(result) - 3) // 2))
+                start = max(0, min(len(self.stages) - limit, current - limit // 2))
+                for i in range(start, min(start + limit, len(self.stages))):
+                    hot = i == current
+                    color = "bold " + AQUA if hot else SUB
+                    bg = HOVER if hot else PANEL
+                    parts = wrap(self.stages[i]["body"], width - 8)
+                    add(f"{i + 1:02}  " + parts[0][1], color, bg=bg, key=i)
+                    if len(parts) > 1 and height >= 26:
+                        add(
+                            "    " + parts[1][1] + ("…" if len(parts) > 2 else ""),
+                            color,
+                            bg=bg,
+                            key=i,
+                        )
+            else:
+                add("01  " + label(self.packet.get("topic") or "本场讨论"), AQUA)
         while len(result) < height - 2:
             add()
         if len(result) < height:
-            add("只读旁观", DIM)
+            add("只读旁观", DIM, "f 专注")
         while len(result) < height:
             add()
         return result[:height]
 
     def detail(self, width, height):
+        lines = []
+
+        def put(text="", style=SUB):
+            lines.append(row(width, PANEL, txt(("  " + text, style))))
+
+        def body(text, n=4):
+            for _, line in wrap(text, width - 5)[:n]:
+                put(line, INK)
+
         p = self.index.get(self.selected)
-        if p and "kind" in p:
-            result = [
-                row(width, PANEL, txt()),
-                row(
-                    width,
-                    PANEL,
-                    txt(("  ◆ Root   /   主持记录", "bold " + LILAC)),
-                    txt((self.phase + "  ", SUB)),
-                ),
-                row(width, PANEL, txt()),
-            ]
-            for a in self.timeline:
-                if "kind" not in a:
-                    continue
-                result.append(
-                    row(
-                        width,
-                        HOVER if p == a else PANEL,
-                        txt(
-                            ("  " + ACTIONS[a["kind"]], AQUA if p == a else SUB),
-                            ("  " + a["target"], COLORS.get(a["target"].lower(), INK)),
-                        ),
-                        txt((a["clock"] + "  ", DIM)),
-                    )
-                )
-            result.extend([row(width, PANEL, txt())] * max(0, height - len(result)))
-            return result[:height]
-        seq = [x for x in self.posts if p and x["thread"] == p["thread"]]
-        result = [
-            row(width, PANEL, txt()),
-            row(
-                width,
-                PANEL,
-                txt(("  同串  /  THREAD", "bold " + DIM)),
-                txt((f"{len(seq)} 条  ", DIM)),
-            ),
-            row(width, PANEL, txt()),
-        ]
-        items = []
-        for x in seq:
-            hot = x == p
-            bg = HOVER if hot else PANEL
-            items.append(
-                row(
-                    width,
-                    bg,
-                    txt(
-                        ("  " + x["no"] + "  ", DIM),
-                        (x["who"].capitalize(), "bold " + COLORS.get(x["who"], LILAC)),
-                    ),
-                    txt((x["clock"] + "  ", DIM)),
-                )
+        put()
+        put("上下文  /  CONTEXT", "bold " + DIM)
+        put("─" * (width - 4), LINE)
+        if p:
+            who = p["who"]
+            put(
+                who.capitalize() + "   " + p.get("no", ACTIONS.get(p.get("kind"), "")),
+                "bold " + COLORS.get(who, AQUA),
             )
-            lines = wrap(x["body"], width - 4)
-            for i, (_, s) in enumerate(lines[:5]):
-                if i == 4 and len(lines) > 5:
-                    s += "…"
-                items.append(row(width, bg, txt(("  " + s, SUB))))
-            items.append(row(width, PANEL, txt()))
-        if p and seq and p != seq[0] and len(items) > height - 4:
-            pos = next((i for i, t in enumerate(items) if t.plain.strip().startswith(p["no"])), 0)
-            items = items[max(0, pos - (height - 4) // 2) :]
-        result.extend(items)
-        while len(result) < height:
-            result.append(row(width, PANEL, txt()))
-        return result[:height]
+            put("第 " + str(p["stage"]) + " 轮   " + p["clock"], DIM)
+            body(p["heading"], 2)
+            put()
+            if who != "root":
+                put("当前分工", "bold " + LILAC)
+                body(label(self.packet.get("roles", {}).get(who.capitalize(), "未提供")), 2)
+                put()
+            if p.get("quote"):
+                src = self.index[p["quote"]]
+                put("↳ " + src["no"] + "  " + src["who"].capitalize(), "bold " + AQUA)
+                body(src["body"])
+                put()
+            if p.get("kind") == "summary":
+                put("会议纪要", "bold " + AQUA)
+                body(p["body"].replace("**", ""), 9)
+            related = [x for x in self.posts if x.get("quote") == p["id"]]
+            if related:
+                put("回应此帖", "bold " + LILAC)
+            else:
+                related = [x for x in self.posts if x["stage"] == p["stage"] and x != p][-4:]
+                put("本轮发言", "bold " + LILAC)
+            for x in related:
+                put(x["no"] + "  " + x["who"].capitalize(), COLORS.get(x["who"], SUB))
+                body(x["body"], 2)
+                put()
+        while len(lines) < height:
+            put()
+        return lines[:height]
+
+    def tinted(self, result):
+        if not self.theme_index:
+            return result
+        table = THEMES[self.theme_index][1]
+        result.spans = [span._replace(style=recolor(span.style, table)) for span in result.spans]
+        return result
+
+    def notice(self, text):
+        self.toast = (time.monotonic() + 3, text)
+        self.refresh()
+
+    def panel_keys(self):
+        if self.panel == "export":
+            return [("Enter", "确认保存"), ("Esc", "取消")]
+        if self.panel == "help":
+            return [("↑↓", "滚动"), ("Esc", "关闭")]
+        if self.panel == "usage":
+            return [("←→", "轮次"), ("↑↓", "滚动"), ("t", "主题"), ("Esc", "返回")]
+        if self.panel == "team":
+            return [("←→", "换成员"), ("Enter", "筛选"), ("Esc", "返回")]
+        if self.panel == "search":
+            return [("↑↓", "选择"), ("Enter", "定位"), ("Esc", "返回")]
+        return [
+            ("↑↓", "选择"),
+            ("Enter", "定位"),
+            ("y", "复制"),
+            ("a", "复制全部"),
+            ("x", "导出"),
+            ("Esc", "返回"),
+        ]
+
+    def panel_hint(self):
+        return {
+            "export": ("确认后写入本机", "Esc 取消"),
+            "notes": (f"{len(self.notes)} 份纪要", "Enter 返回讨论"),
+            "team": ("团队成员", "Enter 查看其发言"),
+            "search": (f"{len(self.results())} 项匹配", "支持成员、关键词、#楼层"),
+            "usage": ("只读统计 · 本地日志", "— 数据缺失"),
+            "help": ("快捷键", "Esc 返回"),
+        }[self.panel]
+
+    def results(self):
+        return reading.matches(self.timeline, self.query)
+
+    def draw_panel(self, out, w, h):
+        titles = {
+            "help": "使用帮助    /    KEYS",
+            "notes": "会议纪要    /    NOTES",
+            "usage": "用量    /    USAGE",
+            "team": "团队成员    /    TEAM",
+            "export": "导出 Markdown",
+            "search": "搜索    /    FIND",
+        }
+        width = min(w - 2, 96 if self.panel == "notes" else 84)
+        inner = width - 6
+        body = []
+        focus = None
+
+        def add(value="", color=SUB, bg=PANEL):
+            body.append(row(width, bg, txt("   ", (value, color))))
+
+        def para(value, color=INK, bg=PANEL):
+            for _, line in wrap(value, inner):
+                add(line, color, bg)
+
+        if self.panel == "help":
+            for key, description in [
+                ("↑ ↓ · PgUp PgDn", "滚动时间线    Home 最早    End 最新"),
+                ("← →", "上一轮 / 下一轮    [ ] 切换已缓存话题"),
+                ("j k · Enter", "选帖 · 查看引用或同串    Esc 返回"),
+                ("1 2 3 · r", "成员筛选 · Root 完整记录    0 全部"),
+                ("Space · f · b", "暂停跟随 · 专注模式 · 收起侧栏"),
+                ("/", "全文、成员、#楼层搜索    支持粘贴"),
+                ("d · n · m", "成员详情 · 全部纪要 · 最新纪要"),
+                ("y · x", "复制选中内容 · 导出当前话题"),
+                ("u · t", "用量 · 切换配色    " + THEMES[self.theme_index][0]),
+                ("q", "只退出旁观，不中断任务"),
+            ]:
+                para(key + "    " + description)
+                add()
+            para("↻ 表示原成员已再次执行。已同步仅表示面板收到末批，不能证明成员已读。", DIM)
+        elif self.panel == "usage":
+            for value, style in reading.usage_rows(self.packet, inner, self.round_index):
+                para(
+                    label(value),
+                    {"title": "bold " + LILAC, "strong": "bold " + AQUA, "dim": DIM, **COLORS}.get(
+                        style, INK
+                    ),
+                )
+        elif self.panel == "team":
+            role = ("root", *NAMES)[self.choice]
+            color = COLORS[role]
+            status = self.phase if role == "root" else self.status(role)[0]
+            posts = [p for p in self.posts if p["who"] == role]
+            add(role.capitalize() + "     " + status, "bold " + color)
+            para(
+                "协调与决策"
+                if role == "root"
+                else label(self.packet.get("roles", {}).get(role.capitalize(), "本轮未提供分工"))
+            )
+            add(f"{len(posts)} 帖    ·    {len({p['stage'] for p in posts})} 轮发言", DIM)
+            add()
+            if role in self.packet.get("metrics", {}).get("returning", []):
+                add("↻  原成员已唤回", AQUA)
+            add("发言记录", "bold " + LILAC)
+            for p in reversed(posts):
+                add()
+                add(p["no"] + "   " + p["clock"] + "   第 " + str(p["stage"]) + " 轮", color)
+                para(p["body"])
+        elif self.panel == "notes":
+            if not self.notes:
+                add("还没有收到会议纪要。")
+            for i, p in enumerate(self.notes):
+                hot = i == self.choice
+                if hot:
+                    focus = len(body)
+                add(
+                    f"{'▸' if hot else ' '} {p['stage']:02}   {p['heading']}",
+                    "bold " + (AQUA if hot else LILAC),
+                    HOVER if hot else PANEL,
+                )
+                para(p["body"].replace("**", ""), INK if hot else SUB, HOVER if hot else PANEL)
+                add()
+        elif self.panel == "search":
+            results = self.results()
+            if not results:
+                para("没有找到对应内容。" if self.query else "输入关键词、成员名或 #楼层号。")
+            for i, p in enumerate(results):
+                hot = i == self.choice
+                if hot:
+                    focus = len(body)
+                add(
+                    ("▸ " if hot else "  ")
+                    + p.get("no", "◆")
+                    + "   "
+                    + p["who"].capitalize()
+                    + "    第 "
+                    + str(p["stage"])
+                    + " 轮    "
+                    + p["clock"],
+                    "bold " + (AQUA if hot else SUB),
+                    HOVER if hot else PANEL,
+                )
+                line = p["body"].replace("\n", " ")
+                pos = max(0, line.casefold().find(self.query.casefold()) - 10)
+                add(("…" if pos else "") + line[pos:], INK if hot else SUB, HOVER if hot else PANEL)
+        elif self.panel == "export":
+            para(
+                "保存本次选择的全部纪要。"
+                if self.confirm == "notes"
+                else "保存当前话题的公开发言和会议纪要。"
+            )
+            add()
+            para("位置  ~/Downloads/Codex Board TUI/", AQUA)
+            add()
+            para("内容可能含敏感信息。按 Enter 在本机创建新文件，不覆盖任何已有文件。", PEACH)
+        top = 2 if h >= 16 else 1
+        cap = h - top - 3
+        if self.panel == "search":
+            out[top + 1] = row(
+                w, HOVER, txt(("   /  ", AQUA), (self.query[-max(2, (w - 13) // 2) :] + "▏", INK))
+            )
+            cap -= 1
+        cap = max(1, cap)
+        self.max_scroll = max(0, len(body) - cap)
+        if focus is not None and self.auto_scroll:
+            self.scroll = min(focus, self.max_scroll)
+        self.scroll = min(self.max_scroll, max(0, self.scroll))
+        indicator = ""
+        if self.panel in ("search", "notes"):
+            total = len(results) if self.panel == "search" else len(self.notes)
+            indicator = f"{min(self.choice + 1, total)} / {total}"
+        elif self.panel == "team":
+            indicator = f"{self.choice + 1} / {1 + self.packet.get('expected', 3)}"
+        elif self.max_scroll:
+            indicator = f"{self.scroll + 1}–{min(self.scroll + cap, len(body))} / {len(body)}"
+        out[top] = row(
+            w,
+            BASE,
+            txt(("  ◆  " + titles[self.panel], "bold " + AQUA)),
+            txt((f"  {indicator}  ", DIM)),
+        )
+        start = top + 1 + (self.panel == "search")
+        for i in range(start, h - 2):
+            k = i - start + self.scroll
+            line = body[k] if k < len(body) else row(width, PANEL, txt())
+            out[i] = row(w, BG, txt(" " * ((w - width) // 2), line))
+
+    def toggle(self, panel):
+        self.toast = None
+        self.panel = None if self.panel == panel else panel
+        if not self.panel and self.follow:
+            self.unread = 0
+        self.choice = max(0, len(self.notes) - 1) if panel == "notes" else 0
+        self.scroll = 0
+        self.auto_scroll = True
+        self.query = ""
+        self.refresh()
+
+    def go(self, mid, remember=False):
+        if mid not in self.index:
+            return
+        if remember:
+            self.jump_back.append(
+                (self.member, self.thread, self.selected, self.bookmark, self.follow, self.pinned)
+            )
+        self.panel = self.thread = None
+        self.member = "root" if self.index[mid].get("kind") in ("assign", "followup") else None
+        self.selected = self.pinned = mid
+        self.bookmark = (mid, -1)
+        self.follow = False
+        self.history.clear()
+        self.refresh()
+
+    def chapter(self, i):
+        if not self.stages:
+            return
+        self.go(self.stages[max(0, min(len(self.stages) - 1, i))]["id"])
+
+    def clip(self, value):
+        if not value:
+            return self.notice("没有可复制的文本")
+        try:
+            reading.copy_text(value)
+            self.notice("已复制到剪贴板")
+        except Exception:
+            self.notice("剪贴板不可用")
+
+    def modal(self, key, char=None):
+        page = self.panel
+        if key == "escape" or key == {
+            "notes": "n",
+            "usage": "u",
+            "team": "d",
+            "help": "question_mark",
+        }.get(page):
+            self.toggle(page)
+            return
+        if page == "export":
+            if key == "enter":
+                subset = self.notes if self.confirm == "notes" else self.timeline
+                self.panel = None
+                try:
+                    file = reading.export_view(
+                        reading.markdown(label(self.packet.get("topic") or "讨论记录"), subset)
+                    )
+                    self.notice("已保存到 Downloads/Codex Board TUI/" + file.name)
+                except OSError:
+                    self.notice("不能写入下载目录")
+            return
+        if key == "t" and page != "search":
+            self.change_theme()
+        if page == "usage" and key in ("left", "right") and self.stages:
+            target = self.round_index - 1 + (1 if key == "right" else -1)
+            if 0 <= target < len(self.stages):
+                self.chapter(target)
+                self.toggle("usage")
+            return
+        if page == "team":
+            if key in ("left", "right"):
+                self.choice = (self.choice + (1 if key == "right" else -1)) % (
+                    1 + self.packet.get("expected", 3)
+                )
+                self.scroll = 0
+            if key == "enter":
+                self.panel = None
+                self.handle("r" if self.choice == 0 else str(self.choice))
+        if page in ("notes", "search"):
+            if page == "search":
+                if key == "backspace" or (char and char.isprintable()):
+                    self.query = (
+                        self.query[:-1] if key == "backspace" else (self.query + char)[:128]
+                    )
+                    self.choice = self.scroll = 0
+                    self.auto_scroll = True
+            options = self.notes if page == "notes" else self.results()
+            if key in ("up", "down"):
+                self.choice = max(
+                    0, min(len(options) - 1, self.choice + (1 if key == "down" else -1))
+                )
+                self.auto_scroll = True
+            if options:
+                self.choice = min(len(options) - 1, self.choice)
+                item = options[self.choice]
+                if key == "enter":
+                    self.go(item["id"], True)
+                elif page == "notes":
+                    if key == "y":
+                        self.clip(item["body"])
+                    if key == "a":
+                        self.clip(reading.notes_text(self.notes))
+                    if key == "x":
+                        self.confirm = "notes"
+                        self.toggle("export")
+            if key in ("up", "down"):
+                return
+        if key in ("up", "down", "pageup", "pagedown", "home", "end"):
+            self.auto_scroll = False
+            self.scroll = max(
+                0,
+                min(
+                    self.max_scroll,
+                    self.scroll
+                    + {
+                        "up": -1,
+                        "down": 1,
+                        "pageup": -max(1, self.size.height - 8),
+                        "pagedown": max(1, self.size.height - 8),
+                        "home": -self.max_scroll,
+                        "end": self.max_scroll,
+                    }[key],
+                ),
+            )
+
+    def change_theme(self):
+        self.theme_index = (self.theme_index + 1) % len(THEMES)
+        self.notice("主题 · " + THEMES[self.theme_index][0])
 
     def render(self):
         w, h = self.size
@@ -473,82 +940,20 @@ class Desk(Widget):
             return txt(("  放大窗口以阅读 · q 退出", PEACH))
         self.hits = {}
         self.shortcuts = {}
-        seconds = int((self.stop or time.monotonic()) - self.begin)
-        clock = f"{seconds // 60:02}:{seconds % 60:02}"
-        top = txt(
-            ("  ◈  ", "bold " + BASE + " on " + LILAC),
-            ("  CODEX", "bold " + INK),
-            (" BOARD", "bold " + LILAC),
-            (" TUI", "bold " + AQUA),
+        self.quote_hits = {}
+        left = (
+            max(22, min(34, w // 5 + 1))
+            if w >= 104 and not self.focus_mode and not self.hide_sidebar
+            else 0
         )
-        if self.packet.get("native") and w >= 55:
-            top.append("   ◆ NATIVE", "bold " + LILAC)
-            if self.round_count and w >= 76:
-                top.append(
-                    f"    ‹  第 {self.round_index} / {self.round_count} 轮  ›", "bold " + AQUA
-                )
-                if self.round_index < self.round_count and w >= 90:
-                    top.append("   回看", PEACH)
-        elif w > 68:
-            top.append("     /    ", LINE)
-            top.append("   ◇ ISOLATED", AQUA)
-        status, tone = ("● LIVE", GREEN) if self.packet.get("ok") else ("◌ 同步中", PEACH)
-        if not self.packet:
-            status, tone = "◌ 正在连接", DIM
-        if self.stop:
-            status, tone = (
-                ("● 末批已缓存", GREEN)
-                if self.packet.get("ok") and not self.stalled
-                else ("! 末批未核实", RED)
-            )
-        ribbon = row(
-            w,
-            BASE,
-            top,
-            txt((" " + status + " ", "bold " + BASE + " on " + tone), ("   " + clock + "   ", SUB)),
-        )
-        left = 22 if w >= 104 and not self.focus_mode else 0
-        right = 39 if w >= 152 and not self.focus_mode and not self.thread else 0
+        right = max(34, min(45, w // 4)) if w >= 152 and not self.focus_mode else 0
         area = w - left - right
+        self.left, self.area = left, area
         body_h = h - 3
         self.page = body_h - 2
         visible = self.filtered
-        if visible and (self.follow or self.selected not in {x["id"] for x in visible}):
+        if visible and (self.follow or self.selected not in {p["id"] for p in visible}):
             self.selected = visible[-1 if self.follow else 0]["id"]
-        posts = [p for p in visible if "kind" not in p]
-        title = "# " + (
-            posts[-1]["channel"] if posts else self.packet.get("channel") or "message-board"
-        )
-        if len({x["channel"] for x in posts}) > 1:
-            title = "全部频道"
-        if self.thread:
-            title = "‹  讨论串  " + self.index.get(self.thread, {}).get("no", "")
-        if self.member == "root":
-            title = "◆ Root  /  主持记录"
-        elif self.member:
-            title += "   /   " + self.member.capitalize()
-        count = f"{len(posts)} 帖"
-        if len(visible) > len(posts) and area >= 60:
-            count += f"  ·  {len(visible) - len(posts)} 动作"
-        state = "追新" if self.follow else "回看" + (f"  +{self.unread}" if self.unread else "")
-        subject = label(self.packet.get("topic") or "")
-        heading = txt(("   " + title, "bold " + INK))
-        stats = txt((count + "   ", DIM), (state + "   ", AQUA if self.follow else PEACH))
-        divider = txt(("   " + "─" * (area - 6), LINE))
-        if subject:
-            heading = txt(("   议题  ", "bold " + AQUA), (subject, "bold " + INK))
-            if len(self.packet.get("stages", {})) > 1:
-                stage = label(self.packet["stages"][self.packet["stage_id"]])
-                divider = txt(("   本轮  ", LILAC), (stage, SUB))
-            if self.thread or self.member:
-                scope = title if self.thread or self.member == "root" else self.member.capitalize()
-                divider = txt(
-                    ("   " + scope + "   ", LILAC), ("─" * max(0, area - cell_len(scope) - 9), LINE)
-                )
-            if heading.cell_len + stats.cell_len + 2 > area:
-                divider = row(area, BG, divider, stats)
-                stats = None
-        mid = [row(area, BG, heading, stats), row(area, BG, divider)]
         self.rows = self.feed(area, visible)
         bottom = max(0, len(self.rows) - self.page)
         if self.follow:
@@ -557,121 +962,170 @@ class Desk(Widget):
             indices = [
                 i
                 for i, (key, off, _) in enumerate(self.rows)
-                if key == self.bookmark[0] and off <= self.bookmark[1]
+                if key == self.bookmark[0]
+                and (off == self.bookmark[1] or (off >= 0 and off < self.bookmark[1]))
             ]
             self.top_line = min(bottom, indices[-1] if indices else 0)
         else:
             self.top_line = 0
-        if visible:
-            for key, _, t in self.rows[self.top_line : self.top_line + self.page]:
-                self.hits[len(mid) + 1] = key
-                mid.append(t)
-        else:
+        if self.stages:
+            if self.follow:
+                self.round_index = len(self.stages)
+            elif self.pinned in self.index:
+                self.round_index = self.index[self.pinned]["stage"]
+            elif self.rows:
+                self.round_index = self.index[self.rows[self.top_line][0]]["stage"]
+            self.round_index = max(1, min(self.round_index, len(self.stages)))
+        ended = self.stop is not None
+        tone = GREEN if self.packet.get("ok") else PEACH
+        status = "● 直播中" if tone == GREEN else "◌ 同步中"
+        if ended:
+            if self.stalled or not self.packet.get("ok"):
+                status, tone = "! 同步未确认", RED
+            else:
+                status = "✓ 已同步"
+        top = txt(
+            ("  ◈  ", "bold " + BASE + " on " + LILAC),
+            ("  CODEX", "bold " + INK),
+            (" BOARD", "bold " + LILAC),
+            (" TUI", "bold " + AQUA),
+        )
+        if w >= 56:
+            top.append("    ◆ NATIVE" if self.packet.get("native") else "    ◇ ISOLATED", LILAC)
+        if self.round_count and w >= 76:
+            top.append(f"     第 {self.round_index} / {self.round_count} 轮", "bold " + AQUA)
+            if self.round_index != self.round_count and w >= 94:
+                top.append("   回看", PEACH)
+        elapsed = int((self.stop or time.monotonic()) - self.begin)
+        ribbon = row(
+            w,
+            BASE,
+            top,
+            txt(
+                (" " + status + " ", "bold " + BASE + " on " + tone),
+                (f"   {elapsed // 60:02}:{elapsed % 60:02}  " if w >= 50 else "", SUB),
+            ),
+        )
+        state = "跟随" if self.follow else "回看"
+        title = label(
+            self.packet.get("topic") or (self.posts[0]["channel"] if self.posts else "等待议题")
+        )
+        heading = txt(("  议题  ", "bold " + AQUA), (title, "bold " + INK))
+        stats = txt(
+            (f" {len(self.posts)} 帖   ", SUB), (state + "  ", AQUA if self.follow else PEACH)
+        )
+        sub = txt(("  " + "─" * (area - 4), LINE))
+        if self.stages:
+            sub = txt(
+                (f"  {self.round_index:02} /   ", LILAC),
+                (
+                    self.stages[self.round_index - 1]["body"]
+                    if len(self.stages) > 1
+                    else "首轮讨论",
+                    SUB,
+                ),
+            )
+        if self.member or self.thread:
+            sub = txt(
+                ("  筛选  ", LILAC),
+                (self.member.capitalize() if self.member else "同一讨论串", AQUA),
+            )
+        mid = [
+            row(area, BG, heading, stats if heading.cell_len + stats.cell_len <= area else None),
+            row(area, BG, sub),
+        ]
+        for key, off, t in self.rows[self.top_line : self.top_line + self.page]:
+            y = len(mid) + 1
+            self.hits[y] = key
+            if off == -2:
+                self.quote_hits[y] = key
+            mid.append(t)
+        if not visible:
             empty = (
                 "此筛选下暂无帖子"
                 if self.posts
-                else "本场没有帖子"
-                if self.stop and tone == GREEN
                 else "连接已断开"
                 if self.stalled
-                else "本场记录未核实"
-                if self.stop
+                else "本场没有帖子"
+                if ended
                 else "等候第一条消息"
-                if self.packet.get("root")
-                else "正在建立专属频道"
             )
-            for _ in range(max(0, self.page // 2 - 2)):
-                mid.append(row(area, BG, txt()))
-            for s, c in [
+            mid.extend(row(area, BG, txt()) for _ in range(max(0, self.page // 2 - 2)))
+            for val, c in [
                 ("─  ◇  ─  ◆  ─  ◇  ─", LILAC),
                 (empty, INK),
-                ("在此只读旁观，退出窗口不影响任务", DIM),
+                ("只读旁观 · 关闭窗口不影响讨论", DIM),
             ]:
-                mid.append(row(area, BG, txt(" " * max(0, (area - cell_len(s)) // 2), (s, c))))
+                mid.append(row(area, BG, txt(" " * max(0, (area - cell_len(val)) // 2), (val, c))))
         while len(mid) < body_h:
             mid.append(row(area, BG, txt()))
         sidebar = self.navigation(left, body_h) if left else []
-        details = self.detail(right, body_h) if right else []
-        self.left = left
-        self.area = area
-        output = [ribbon]
-        for y, line in enumerate(mid[:body_h]):
-            output.append(txt(sidebar[y] if left else "", line, details[y] if right else ""))
+        detail = self.detail(right, body_h) if right else []
+        out = [ribbon] + [
+            txt(sidebar[i] if left else "", line, detail[i] if right else "")
+            for i, line in enumerate(mid[:body_h])
+        ]
         note = (
-            "末批未核实"
+            "同步未确认"
             if tone == RED
-            else ("讨论结束 · 原生记录由当前 CLI 管理" if w >= 74 else "原生讨论结束")
-            if self.stop and self.packet.get("native")
-            else ("讨论结束 · 仅本窗口缓存，关闭后不归档" if w >= 96 else "已结束 · 不归档")
-            if self.stop
-            else "跟随最新"
+            else "讨论已结束"
+            if ended
+            else self.phase
             if self.follow
-            else "后台继续收帖"
+            else "后台收帖"
         )
-        if not self.follow and self.unread:
-            note += f"   ·   新动态 +{self.unread}"
+        if self.round_count > 1 and not self.follow:
+            note += f"   ·   最新第 {self.round_count} 轮"
+        if self.unread:
+            note += f"    ↓ {self.unread} 条新动态"
+        selected = self.index.get(self.selected, {})
         hint = (
-            "Esc 返回"
-            if self.thread or self.member
+            "Enter 查看引用"
+            if selected.get("quote")
             else "Enter 同串"
-            if self.selected in self.index and self.index[self.selected]["thread"]
+            if selected.get("thread")
             else "r 主持记录"
         )
-        output.append(
+        if self.jump_back or self.member or self.thread:
+            hint = "Esc 返回"
+        if self.panel:
+            self.draw_panel(out, w, h)
+            note, hint = self.panel_hint()
+        if self.toast and self.toast[0] > time.monotonic():
+            note, hint = self.toast[1], ""
+        out.append(
             row(
                 w,
                 HOVER,
                 txt(("  " + note, tone if self.follow else PEACH)),
-                txt((("↑ ↓ 浏览     " if w >= 74 else "") + hint + "    End 追新  ", SUB)),
+                txt((hint + "  ", SUB)),
             )
         )
         keys = [
-            ("q", "退出"),
+            ("↑↓", "浏览"),
+            ("←→", "轮次"),
+            ("/", "搜索"),
+            ("n", "纪要"),
+            ("u", "用量"),
+            ("d", "成员"),
             ("?", "帮助"),
-            ("r", "Root"),
-            ("m", "纪要" if self.summary else "待总结"),
-            ("Space", "暂停" if self.follow else "追新"),
-            ("f", "专注"),
-            ("1–3", "成员"),
-            ("0", "全部"),
-            ("PgUp", "回看"),
-            ("j/k", "选帖"),
+            ("q", "退出"),
         ]
-        if self.round_count > 1:
-            keys.insert(1, ("← →", "切换轮次"))
+        if not self.follow:
+            keys[0:2] = [("End", "最新"), ("y", "复制"), ("←→", "轮次")]
+        if self.panel:
+            keys = self.panel_keys()
         footer = txt("  ")
         for key, desc in keys:
-            chunk = txt((key, "bold " + AQUA), (" " + desc + "    ", SUB))
+            chunk = txt((key, "bold " + AQUA), (" " + desc + "   ", SUB))
             if footer.cell_len + chunk.cell_len > w:
                 break
             footer.append(chunk)
-        output.append(row(w, BASE, footer))
-        if self.nav:
-            lines = [
-                "◈   使用帮助",
-                "",
-                "↑ ↓   上下滚动       j k   选择帖子",
-                "PgUp / PgDn   翻页    Home   最早",
-                "Enter   进入同串      Esc   返回",
-                "1 2 3   按成员筛选    0   全部",
-                "r   Root 主持记录     m   跳到会议纪要",
-                "◆ 主持动作不计入帖子，● 为频道发言",
-                "Space   暂停 / 继续   End   追新",
-                "f   专注阅读          q   仅退出旁观",
-                "",
-                "末批已缓存仅指窗口收齐，不表示成员已读。",
-                "Esc 关闭",
-            ]
-            if self.round_count > 1:
-                lines.insert(2, "← →   切换轮次        End   回到最新轮")
-            start = max(1, (h - len(lines)) // 2)
-            for i, s in enumerate(lines[: h - 2]):
-                output[start + i] = row(
-                    w, PANEL, txt(" " * max(2, (w - 42) // 2), (s, AQUA if i == 0 else INK))
-                )
-        return Text("\n").join(output)
+        out.append(row(w, BASE, footer))
+        return self.tinted(Text("\n").join(out))
 
     def position(self, offset):
+        self.pinned = None
         self.follow = False
         self.top_line = max(0, min(offset, len(self.rows) - self.page))
         self.bookmark = self.rows[self.top_line][:2] if self.rows else None
@@ -694,11 +1148,36 @@ class Desk(Widget):
                 else self.top_line
             )
 
-    def handle(self, key):
-        if self.nav:
-            self.nav = False
-        elif key in ("question_mark", "?", "f1"):
-            self.nav = True
+    def handle(self, key, char=None):
+        if self.panel:
+            self.modal(key, char)
+            self.refresh()
+            return
+        self.toast = None
+        if key in ("question_mark", "?", "f1", "slash", "/", "n", "u", "d"):
+            self.toggle(
+                {"slash": "search", "/": "search", "n": "notes", "u": "usage", "d": "team"}.get(
+                    key, "help"
+                )
+            )
+        elif key == "b":
+            self.hide_sidebar = not self.hide_sidebar
+        elif key == "t":
+            self.change_theme()
+        elif key == "x":
+            if self.posts or self.notes:
+                self.confirm = "thread"
+                self.toggle("export")
+        elif key == "y":
+            self.clip(self.index.get(self.selected, {}).get("body"))
+        elif key in ("left", "right") and self.stages:
+            self.chapter(self.round_index - 1 + (1 if key == "right" else -1))
+        elif key == "enter" and self.index.get(self.selected, {}).get("quote"):
+            self.go(self.index[self.selected]["quote"], True)
+        elif key == "escape" and self.jump_back:
+            self.member, self.thread, self.selected, self.bookmark, self.follow, self.pinned = (
+                self.jump_back.pop()
+            )
         elif key == "f":
             self.focus_mode = not self.focus_mode
         elif key in ("down", "up", "pageup", "pagedown", "home"):
@@ -717,22 +1196,25 @@ class Desk(Widget):
         elif key in ("space", "end", "0"):
             self.thread = self.member = self.bookmark = None
             self.follow = True
+            self.pinned = None
+            self.jump_back.clear()
             self.history.clear()
             self.unread = 0
         elif key == "m" and self.summary:
             self.member = self.thread = None
             self.history.clear()
-            self.selected = self.summary["id"]
+            self.selected = self.pinned = self.summary["id"]
             self.bookmark = (self.selected, -1)
             self.follow = False
             self.unread = 0
         elif key == "r" or (key in ("1", "2", "3") and int(key) <= self.packet.get("expected", 3)):
+            self.pinned = None
             self.member = "root" if key == "r" else NAMES[int(key) - 1]
             self.follow = False
             self.thread = self.bookmark = self.selected = None
             self.history.clear()
         elif key in ("j", "k", "tab", "shift+tab"):
-            ids = [p["id"] for p in self.filtered]
+            ids = list(dict.fromkeys(r[0] for r in self.rows))
             if self.selected in ids:
                 direction = 1 if key in ("j", "tab") else -1
                 self.choose(ids[min(len(ids) - 1, max(0, ids.index(self.selected) + direction))])
@@ -757,30 +1239,39 @@ class Desk(Widget):
         self.refresh()
 
     def on_click(self, event):
-        if self.nav:
-            self.handle("escape")
+        if self.panel:
+            return
         elif event.x < self.left:
             if event.y in self.shortcuts:
                 shortcut = self.shortcuts[event.y]
                 if isinstance(shortcut, int):
-                    self.app.show_round(shortcut)
+                    self.chapter(shortcut)
                 else:
                     self.handle(shortcut)
         elif event.x < self.left + self.area and event.y in self.hits:
+            if event.y in self.quote_hits:
+                self.go(self.index[self.quote_hits[event.y]]["quote"], True)
+                return
             self.choose(self.hits[event.y])
             if event.chain >= 2:
                 self.handle("enter")
 
     def on_mouse_scroll_up(self):
-        self.position(self.top_line - 3)
+        if self.panel:
+            self.handle("up")
+        else:
+            self.position(self.top_line - 3)
 
     def on_mouse_scroll_down(self):
-        self.position(self.top_line + 3)
+        if self.panel:
+            self.handle("down")
+        else:
+            self.position(self.top_line + 3)
 
 
 class Board(App):
     TITLE = "Codex Board TUI"
-    BINDINGS = [("q", "quit", "退出旁观"), ("ctrl+c", "quit", "退出旁观")]
+    BINDINGS = [("ctrl+c", "quit", "退出旁观")]
     ENABLE_COMMAND_PALETTE = False
 
     def __init__(self, token=None):
@@ -792,6 +1283,7 @@ class Board(App):
         self.lost = False
         self.rounds = []
         self.round_offset = 0
+        self.active_slot = 0
 
     def reconnect(self, token):
         self.check_mail()
@@ -804,6 +1296,7 @@ class Board(App):
         if not self.rounds:
             return
         index = min(max(index, 0), len(self.rounds) - 1)
+        self.active_slot = index
         packet, begin, stop = self.rounds[index]
         self.desk.reset_view()
         self.desk.round_index = self.round_offset + index + 1
@@ -818,10 +1311,10 @@ class Board(App):
         now = time.monotonic()
         stop = now if packet["end"] else None
         previous = self.rounds[-1][0] if self.rounds else {}
-        if (
-            not self.rounds
-            or previous.get("channel") != packet["channel"]
-            or previous.get("stage_id") != packet.get("stage_id")
+        # One continuous timeline per topic, independent of the number of turns.
+        if not previous or (previous.get("channel"), previous.get("thread_id")) != (
+            packet.get("channel"),
+            packet.get("thread_id"),
         ):
             if len(self.rounds) == 12:
                 self.rounds.pop(0)
@@ -829,9 +1322,16 @@ class Board(App):
             self.rounds.append((packet, now, stop))
             self.show_round(len(self.rounds) - 1)
         else:
-            self.rounds[-1] = packet, self.rounds[-1][1], stop
-            if self.desk.round_index == self.desk.round_count:
-                self.desk.apply(packet)
+            begin = self.rounds[-1][1]
+            self.rounds[-1] = packet, begin, stop
+            if self.active_slot == len(self.rounds) - 1:
+                d = self.desk
+                if previous.get("stage_id") != packet.get("stage_id"):
+                    d.stop = None
+                    d.stalled = False
+                    if d.follow and not d.panel:
+                        d.member = d.thread = d.selected = d.pinned = d.bookmark = None
+                d.apply(packet)
 
     def compose(self) -> ComposeResult:
         yield self.desk
@@ -840,11 +1340,16 @@ class Board(App):
         if self.token:
             threading.Thread(target=self.receive, daemon=True).start()
         self.set_interval(0.10, self.check_mail)
-        self.set_interval(1, self.tick)
+        self.set_interval(0.24, self.tick)
 
     def tick(self):
-        if not self.desk.stop:
-            self.desk.refresh()
+        d = self.desk
+        if d.pulse or d.toast or not d.stop:
+            now = time.monotonic()
+            d.pulse = {k: v for k, v in d.pulse.items() if v > now}
+            if d.toast and now > d.toast[0]:
+                d.toast = None
+            d.refresh()
 
     def receive(self):
         import link_pipe as pipe
@@ -875,14 +1380,22 @@ class Board(App):
                 self.desk.apply({"disconnected": True})
 
     def on_key(self, event):
-        if not self.desk.nav and len(self.rounds) > 1 and event.key in ("left", "right", "end"):
-            index = self.desk.round_index - self.round_offset - 1
-            if event.key != "end":
-                self.show_round(index + (1 if event.key == "right" else -1))
+        key = event.key
+        if self.desk.panel != "search" and len(key) == 1:
+            key = key.lower()
+        if not self.desk.panel:
+            if key == "q":
+                return self.exit()
+            if key in ("left_square_bracket", "right_square_bracket"):
+                self.show_round(self.active_slot + (1 if key == "right_square_bracket" else -1))
                 return
-            if index != len(self.rounds) - 1:
+            if key == "end" and self.rounds and self.active_slot != len(self.rounds) - 1:
                 self.show_round(len(self.rounds) - 1)
-        self.desk.handle(event.key)
+        self.desk.handle(key, event.character)
+
+    def on_paste(self, event):
+        if self.desk.panel == "search":
+            self.desk.handle("paste", label(event.text))
 
 
 if __name__ == "__main__":

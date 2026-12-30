@@ -17,6 +17,8 @@ Optional style checks are `ruff check .` and `ruff format --check .`.
 - `live.py` drains the CLI stream and polls the per-run SQLite board. The sender keeps only the newest complete snapshot so slow viewers do not block Codex.
 - `link_pipe.py` implements framed JSON over a local, current-user Windows pipe.
 - `viewer.py` renders the Textual UI and keeps the reading position independent from delivery.
+- `reading.py` resolves exact quotes and handles search, usage formatting, clipboard and explicit exports.
+- `signals.py` verifies local session identity before reading lifecycle events and usage counters.
 - `tools/manage.py` installs from an explicit file list. Keep the installer list in sync with runtime source changes.
 
 ## Before submitting

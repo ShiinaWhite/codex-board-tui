@@ -177,7 +177,11 @@ class Check(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(d.thread, "1")
                 await pilot.press("escape")
                 self.assertEqual(d.member, "root")
-                await pilot.click(d, offset=(4, 19))
+                await pilot.click(
+                    d, offset=(4, next(y for y, k in d.shortcuts.items() if k == "n"))
+                )
+                self.assertEqual(d.panel, "notes")
+                await pilot.press("enter")
                 self.assertEqual(d.selected, d.summary["id"])
                 self.assertIn("结论", d.render().plain)
                 await pilot.press("1", "m")
